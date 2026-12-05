@@ -20,14 +20,20 @@
  *   4. cmdWatch starts neither when no opt-in env vars are set (default)
  *   5. SIGTERM exits cleanly (exit code 0) and releases any held worker leases
  *
- * Test budget: each test spawns a subprocess and waits for the watcher to
+ * Test duration: each test spawns a subprocess and waits for the watcher to
  * print its startup banner before terminating it. Total per test ~1-2s.
  */
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
+
+// No per-test or per-wait wall clock (ADR-0213, master-harness-r4qjk.788). Every wait below is for
+// an event (a stdout line, a journaled row, the process exiting); a watcher that stops making
+// progress is the outer runner's to name. A fixed budget here only measured how loaded the host
+// was: an 8000 ms wait for the startup banner read '' at load ~50 (vn4rz.154 land 2).
+setDefaultTimeout(0);
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 const CLAWMEM_ENTRY = join(REPO_ROOT, "src", "clawmem.ts");
@@ -84,15 +90,15 @@ interface SpawnResult {
 
 /**
  * Spawn `bun src/clawmem.ts watch` with the given env vars layered on top
- * of the current process env. Wait until either (a) `expectStdoutSubstring`
- * appears in stdout, or (b) `bootMs` elapses, then send SIGTERM and wait
- * for the subprocess to exit. Returns the captured exit code and full
- * stdout/stderr buffers.
+ * of the current process env. Wait until `expectStdoutSubstring` appears in
+ * stdout (or, with null, the generic `Watching ` banner), or until the watcher
+ * exits on its own, then send SIGTERM and wait for it to exit. Returns the
+ * captured exit code and full stdout/stderr buffers.
  *
- * `bootMs` is the maximum time we wait for the watcher to print its
- * startup banner before giving up and SIGTERM-ing anyway. The test still
- * collects whatever stdout/stderr was buffered, so a watcher that crashed
- * during boot can be diagnosed from the captured stderr.
+ * The wait has no deadline: the banner is an event, not a time. A watcher that
+ * crashed during boot ends the wait by exiting, so the failure is diagnosable
+ * from the captured stderr; one that neither prints nor exits is hung, and the
+ * outer runner's liveness check names it.
  */
 /**
  * Build a fresh env for the spawned watcher that does NOT inherit any
@@ -117,7 +123,6 @@ function cleanInheritedEnv(): Record<string, string> {
 async function spawnAndStop(
   envOverrides: Record<string, string>,
   expectStdoutSubstring: string | null,
-  bootMs: number,
   cwd: string,
 ): Promise<SpawnResult> {
   // IMPORTANT: cwd must NOT be REPO_ROOT. Bun auto-loads `.env` from the
@@ -169,35 +174,18 @@ async function spawnAndStop(
     }
   })();
 
-  // Poll stdout until either the expected banner appears or bootMs elapses.
-  const start = Date.now();
-  while (Date.now() - start < bootMs) {
-    if (expectStdoutSubstring && stdoutBuf.includes(expectStdoutSubstring)) {
-      break;
-    }
-    if (!expectStdoutSubstring && stdoutBuf.includes("Watching ")) {
-      // No specific banner expected — wait for the generic watcher banner
-      // so we know cmdWatch has reached the worker startup section.
-      break;
-    }
+  // Wait for the banner, or for the watcher to exit without it. No deadline: this is an event wait.
+  const banner = expectStdoutSubstring ?? "Watching ";
+  let exitedOnItsOwn = false;
+  void proc.exited.then(() => { exitedOnItsOwn = true; });
+  while (!stdoutBuf.includes(banner) && !exitedOnItsOwn) {
     await Bun.sleep(50);
   }
 
-  // Send SIGTERM and give the shutdown handler a moment to run.
+  // Send SIGTERM and wait for the shutdown handler to finish. A hung shutdown is a hang, not a
+  // pass: exitCode is the real exit code, and the outer runner's liveness check names a stuck one.
   proc.kill("SIGTERM");
-
-  // proc.exited is a Promise<number> that resolves when the subprocess
-  // exits. Cap the wait so a hung shutdown does not wedge the test suite.
-  const exitCode = await Promise.race([
-    proc.exited,
-    Bun.sleep(5000).then(() => null),
-  ]);
-
-  // If still alive after 5s, force-kill so the test suite can move on.
-  // The test will still fail because exitCode === null.
-  if (exitCode === null) {
-    try { proc.kill("SIGKILL"); } catch { /* already dead */ }
-  }
+  const exitCode = await proc.exited;
 
   // Drain any final stdout/stderr now that the process has exited.
   await Promise.all([stdoutPromise, stderrPromise]);
@@ -239,7 +227,6 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         CLAWMEM_HEAVY_LANE_WINDOW_END: "23",
       },
       "[watch] Starting heavy maintenance lane worker",
-      8000,
       fixture.tmpRoot,
     );
 
@@ -258,7 +245,6 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         CLAWMEM_CONSOLIDATION_INTERVAL: "15000",
       },
       "[watch] Starting consolidation worker",
-      8000,
       fixture.tmpRoot,
     );
 
@@ -279,7 +265,6 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         CLAWMEM_HEAVY_LANE_WINDOW_END: "23",
       },
       "[watch] Starting heavy maintenance lane worker",
-      8000,
       fixture.tmpRoot,
     );
 
@@ -296,7 +281,6 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         CLAWMEM_CONFIG_DIR: fixture.configDir,
       },
       null, // No specific banner — wait for the generic "Watching ..." line
-      8000,
       fixture.tmpRoot,
     );
 
@@ -320,7 +304,6 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         CLAWMEM_HEAVY_LANE_WINDOW_END: "23",
       },
       "[watch] Starting heavy maintenance lane worker",
-      8000,
       fixture.tmpRoot,
     );
 
@@ -378,7 +361,7 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
 // vars defaults it to null, which `isInQuietWindow` treats as "always open"
 // at every hour — the only hour-independent way to force the gate open.
 //
-// Test budget ~35s. Worth the wall time because it is the ONLY automated
+// Test duration ~35s on an idle host (the watcher's own 30s interval clamp). Worth the wall time because it is the ONLY automated
 // check that the lifecycle wiring (start → tick → SIGTERM → drain → release
 // → store close) holds end-to-end against a real subprocess.
 
@@ -449,12 +432,15 @@ describe("cmdWatch worker hosting (v0.8.2 slow path)", () => {
         }
       })();
 
-      // Poll the vault SQLite until at least one heavy-lane row appears in
-      // maintenance_runs. The first setInterval fire is at t+30s; allow a
-      // generous 50s ceiling for slow CI environments.
-      const pollDeadline = Date.now() + 50_000;
+      // Poll the vault SQLite until at least one heavy-lane row appears in maintenance_runs. The
+      // first setInterval fire is at t+30s of the watcher's own clock; how long that takes on a
+      // loaded host is not this test's business, so there is no deadline. The wait ends on the
+      // event (a journaled row) or on the watcher exiting without one (a crash, diagnosable from
+      // the stderr buffer); a watcher that does neither is hung and the outer runner names it.
+      let watcherExited = false;
+      void proc.exited.then(() => { watcherExited = true; });
       let heavyRows: { cnt: number } = { cnt: 0 };
-      while (Date.now() < pollDeadline) {
+      while (!watcherExited) {
         if (existsSync(localFixture.vaultPath)) {
           try {
             const db = new Database(localFixture.vaultPath, { readonly: true });
@@ -478,18 +464,11 @@ describe("cmdWatch worker hosting (v0.8.2 slow path)", () => {
         await Bun.sleep(500);
       }
 
-      // SIGTERM and wait for clean exit. The async shutdown closure must
-      // drain the in-flight tick (if one is still running) before closing
-      // the store. Cap the wait at 35s — the heavy-lane stop drain timeout
-      // is 30s, plus 5s of slack for cleanup.
+      // SIGTERM and wait for the clean exit. The async shutdown closure must drain the in-flight
+      // tick (if one is still running) before closing the store; the exit is the event awaited,
+      // with no cap, so a slow drain under load is still a pass and a stuck one is a hang.
       proc.kill("SIGTERM");
-      const exitCode = await Promise.race([
-        proc.exited,
-        Bun.sleep(35_000).then(() => null),
-      ]);
-      if (exitCode === null) {
-        try { proc.kill("SIGKILL"); } catch { /* already dead */ }
-      }
+      const exitCode = await proc.exited;
       await Promise.all([stdoutPromise, stderrPromise]);
 
       // Assertions
@@ -526,6 +505,5 @@ describe("cmdWatch worker hosting (v0.8.2 slow path)", () => {
         db.close();
       }
     },
-    90_000, // overall test timeout: 90s ceiling for poll + drain + exit
   );
 });
