@@ -652,8 +652,12 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
     await withServe(
       { CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "120000" },
       async (s) => {
-        // A leg still embedding at the deadline dies at once and leaves nothing behind, so count
-        // what reached the scan rather than assume each expiry did.
+        // Expiry retires every worker of the pool, and each one counts as abandoned until its
+        // `close`, including a leg killed while still embedding, which never reaches the scan.
+        // That close is asynchronous: under load it can land after the next request, which then
+        // sheds with fewer than VEC_DEADLINE_MAX_ABANDONED scans logged (master-harness-vn4rz.157).
+        // So assert the bound, not an exact count: every scan that started is still blocked and
+        // still counted, so past the cap no request starts another and the total never exceeds it.
         let shed: Awaited<ReturnType<Serve["post"]>> | undefined;
         for (let i = 0; i < VEC_DEADLINE_MAX_ABANDONED + 4 && !shed; i++) {
           const res = await s.post(Q_BLOCK);
@@ -663,7 +667,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(shed).toBeDefined();
         expect(shed!.status).toBe(200);
         expect(shed!.body.hits.map((h: Hit) => h.file)).toContain("alpha/ferry.md");
-        expect(scanThreads().length).toBe(VEC_DEADLINE_MAX_ABANDONED);
+        expect(scanThreads().length).toBeLessThanOrEqual(VEC_DEADLINE_MAX_ABANDONED);
         const timings = await s.timings();
         expect(timings.at(-1)!.counts.vec_deadline_shed).toBe(1);
       },
