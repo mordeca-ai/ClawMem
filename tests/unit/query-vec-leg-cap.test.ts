@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,9 @@ import { createStore, expandQueryCacheKey } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { capVectorExpansions, queryVecExpansionLegCap } from "../../src/search-utils.ts";
 import { fakeEmbedVector, startFakeEmbedServer } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.92 — CLAWMEM_QUERY_VEC_EXPANSION_LEGS caps the expansion vector legs
@@ -202,5 +205,5 @@ describe("CLI query — the cap reaches the vector legs (subprocess)", () => {
       server.stop();
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 });

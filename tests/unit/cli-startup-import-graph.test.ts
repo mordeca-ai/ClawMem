@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * vn4rz.116 — CLI startup floor. Every `clawmem` invocation used to statically import the whole
@@ -14,6 +14,9 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { mkdtempSync, rmSync, readFileSync, existsSync } from "fs";
 import { join, relative } from "path";
 import { tmpdir } from "os";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const REPO_ROOT = new URL("../..", import.meta.url).pathname;
 const SRC_ROOT = join(REPO_ROOT, "src");
@@ -41,7 +44,6 @@ function loaded(args: string[]): Set<string> {
     env: { ...env, CLAWMEM_LOAD_RECORD: rec },
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 60_000,
   });
   expect(existsSync(rec)).toBe(true);
   return new Set(readFileSync(rec, "utf8").split("\n").filter(Boolean).map(p => relative(SRC_ROOT, p)));
@@ -59,7 +61,7 @@ beforeAll(() => {
     XDG_CONFIG_HOME: join(root, "config"),
   };
   // `status` creates the (empty) index so the read-only verbs below have one to open.
-  Bun.spawnSync({ cmd: ["bun", "src/clawmem.ts", "status"], cwd: REPO_ROOT, env, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+  Bun.spawnSync({ cmd: ["bun", "src/clawmem.ts", "status"], cwd: REPO_ROOT, env, stdout: "pipe", stderr: "pipe" });
 });
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));

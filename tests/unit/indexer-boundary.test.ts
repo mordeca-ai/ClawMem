@@ -12,7 +12,7 @@
  *   D8.2(#340)  a failed enrichment wrote an EMPTY note over a learned one
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -26,6 +26,9 @@ import { runConsolidationTick } from "../../src/consolidation.ts";
 import { buildMcpServer } from "../../src/mcp.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // Per-run unique root (vn4rz.79): a fixed path is clobbered by overlapping runs; beforeEach/afterEach rmSync it, mkdirSync(CONTENT) recreates it.
 const ROOT = mkdtempSync(join(tmpdir(), "clawmem-indexer-boundary-"));
@@ -173,7 +176,7 @@ describe("D9: a reindex must not undo forget or archival", () => {
     expect(rowOf("zanzibarprotocol.md")!.deactivated_reason).toBe("forget");
     await reindex();                       // the file is still on disk
     expect(rowOf("zanzibarprotocol.md")!.active).toBe(0);
-  }, 60_000);
+  });
 
   it("updateProfile refuses to rebuild a forgotten profile, through its production path", () => {
     // The generic helper is tested elsewhere; this drives updateProfile itself, so deleting
@@ -233,7 +236,7 @@ describe("D9: a reindex must not undo forget or archival", () => {
     const ok = Bun.spawnSync(["./bin/clawmem", "profile", "rebuild"], { env });
     expect(ok.stdout.toString() + ok.stderr.toString()).toContain("Profile rebuilt");
     store = createStore(DB);
-  }, 120_000);
+  });
 
   it("clawmem update's automatic rebuild reports the refusal too", async () => {
     // The auto-rebuild caller is a SECOND renderer; the `profile rebuild` test does not cover it,
@@ -256,7 +259,7 @@ describe("D9: a reindex must not undo forget or archival", () => {
 
     store = createStore(DB);
     expect(rowOf("u.md")!.active).toBe(1);   // the refusal must not derail the index pass
-  }, 120_000);
+  });
 
   it("reports 'failed' when the profile row cannot be written", () => {
     // Without this, reverting the insert-path catch to a success value passes the suite —
@@ -403,7 +406,7 @@ describe("D7 through the real CLI — the blanket deactivation is gone", () => {
     expect(dbOnly.active).toBe(1);          // was 0 — orphaned, with archived_at NULL
     expect(dbOnly.archived_at).toBeNull();
     expect(rowOf("cli.md")!.active).toBe(1);
-  }, 120_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -498,7 +501,7 @@ describe("D8.2: enrichment failure must not write an empty note", () => {
     expect(logged.some(l => /No note stored/.test(l))).toBe(true);
     expect(logged.some(l => /made no change/.test(l))).toBe(true);
     expect(logged.some(l => /Completed note refresh/.test(l))).toBe(false);
-  }, 60_000);
+  });
 
   it("consolidation backfill skips the link pass and leaves the row retryable", async () => {
     // Production path, not the helper: a mutant that drops the `continue` in backfillAmem would
@@ -535,5 +538,5 @@ describe("D8.2: enrichment failure must not write an empty note", () => {
       (store.db.prepare("SELECT amem_keywords FROM documents WHERE id = ?").get(id) as { amem_keywords: string | null }).amem_keywords,
     ).toBeNull();                                                 // still eligible for backfill
     expect(logged.some(l => /Enriched doc/.test(l))).toBe(false); // and not reported as enriched
-  }, 60_000);
+  });
 });

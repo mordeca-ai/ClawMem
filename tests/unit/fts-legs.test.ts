@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,9 @@ import { createStore } from "../../src/store.ts";
 import { WORKER_LOADED_MESSAGE } from "../../src/worker-load-guard.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.135 — FTS off the main thread, under the query budget.
@@ -257,7 +260,7 @@ beforeAll(() => {
     }
   })();
   store.close();
-}, 120_000);
+});
 
 afterAll(() => {
   for (const [k, v] of Object.entries(savedEnv)) {
@@ -291,7 +294,7 @@ describe("FtsLegs with a real worker", () => {
       main.close();
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("is read-only: the worker's handle cannot write", async () => {
     const legs = new FtsLegs();
@@ -308,7 +311,7 @@ describe("FtsLegs with a real worker", () => {
     } finally {
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("a vault that cannot be opened is a failure at once, and the next request still works", async () => {
     const legs = new FtsLegs();
@@ -327,7 +330,7 @@ describe("FtsLegs with a real worker", () => {
     } finally {
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("a stall inside the worker is cut at the budget and the worker is counted as abandoned", async () => {
     process.env.CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS = "3000";
@@ -344,7 +347,7 @@ describe("FtsLegs with a real worker", () => {
       delete process.env.CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS;
       legs.close();
     }
-  }, 60_000);
+  });
 });
 
 describe("FtsLegs and the terminate-during-load rule (vn4rz.135)", () => {

@@ -1,10 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { fakeEmbedVector, startFakeEmbedServer } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const CLI = new URL("../../src/clawmem.ts", import.meta.url).pathname;
 
@@ -70,5 +73,5 @@ describe("CLI vsearch minimum score", () => {
     } finally {
       server.stop();
     }
-  }, 120_000);
+  });
 });

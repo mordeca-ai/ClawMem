@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,9 @@ import {
   WORKER_LOADED_MESSAGE,
   WorkerLoadGuard,
 } from "../../src/worker-load-guard.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.135 — a worker is never terminated while it is still loading (Bun 1.3.13
@@ -145,5 +148,5 @@ describe("a worker cut during load, on a real Worker", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 });

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,9 @@ import { createStore, expandQueryCacheKey } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { ftsVecOverlapEnabled } from "../../src/vec-deadline.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.150: under a request budget with the vector deadline on, FTS and the
@@ -237,7 +240,7 @@ beforeAll(() => {
     },
   });
   seedVault();
-}, 120_000);
+});
 
 afterAll(() => {
   fake.stop(true);
@@ -274,7 +277,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
       expect(r.ms).toBeLessThan(2 * STALL_MS - 0.35 * STALL_MS);
       expect(t!.counts.fts_vec_overlap).toBe(1);
     });
-  }, 90_000);
+  });
 
   test("b: FTS cut by the budget while the vector leg finished in time: the vector hits stay, the reply is degraded", async () => {
     await withServe(
@@ -299,7 +302,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
         expect(t!.counts.vec_legs).toBe(1);
       },
     );
-  }, 90_000);
+  });
 
   test("c: a strong FTS signal skips expansion, and the original vector leg still ran", async () => {
     await withServe({ ...BUDGETED, CLAWMEM_DISABLE_FTS_BYPASS: "false" }, async (s) => {
@@ -321,7 +324,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
       expect(strong.stages.vec_legs).toBeDefined();
       expect(rows[2]!.stages.expand).toBeDefined();
     });
-  }, 90_000);
+  });
 
   test("d: without a budget the stages run in the old order, FTS then the vector stage", async () => {
     for (const extra of [{}, { CLAWMEM_QUERY_VEC_DEADLINE_MS: "7000" }] as Record<
@@ -336,7 +339,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
         expect(vec_legs!.start_ms).toBeGreaterThanOrEqual(end(fts!) - 2); // stamps are rounded to 1 ms
       });
     }
-  }, 90_000);
+  });
 
   test("d2: a budget with the vector deadline off keeps the old order and says so", async () => {
     await withServe({ CLAWMEM_QUERY_BUDGET_MS: "9000" }, async (s) => {
@@ -345,7 +348,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
       expect(t!.counts.fts_vec_overlap).toBe(0);
       expect(t!.stages.vec_legs!.start_ms).toBeGreaterThanOrEqual(end(t!.stages.fts!) - 2);
     });
-  }, 90_000);
+  });
 
   test("e: CLAWMEM_QUERY_FTS_VEC_OVERLAP=0 restores the serial order and the serial cost", async () => {
     await withServe({ ...BUDGETED, ...STALLS, CLAWMEM_QUERY_FTS_VEC_OVERLAP: "0" }, async (s) => {
@@ -357,7 +360,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
       expect(t!.stages.vec_legs!.start_ms).toBeGreaterThanOrEqual(end(t!.stages.fts!) - 2);
       expect(r.ms).toBeGreaterThanOrEqual(2 * STALL_MS - 100); // both stalls, one after the other
     });
-  }, 90_000);
+  });
 
   test("f: an FTS worker failure still falls back to the main thread while the vector stage runs beside it", async () => {
     await withServe(
@@ -374,5 +377,5 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
         expect(t!.counts.vec_legs).toBe(1);
       },
     );
-  }, 90_000);
+  });
 });

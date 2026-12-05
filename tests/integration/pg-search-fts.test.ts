@@ -31,13 +31,16 @@
  * column); index usage at real scale is a separate probe.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 import pg from "pg";
 import { createPgTestSchema, PG_TEST_SETUP_TIMEOUT_MS, type PgTestSchema } from "./pg-test-schema.ts";
 import { closePool } from "../../src/pg/client.ts";
 import { setPgSchema } from "../../src/pg/config.ts";
 import { pgSearchFts, pgSearchFtsDetailed } from "../../src/pg/search-fts.ts";
 import { PgFtsSearchTimeoutError } from "../../src/pg/errors.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const URL_ = process.env.CLAWMEM_PG_URL;
 const DIM = 8;
@@ -366,7 +369,7 @@ d("PG lexical (FTS) read path", () => {
     expect(after.map(r => r.displayPath)).toEqual([
       "research/weight-title.md", "research/weight-body.md",
     ]);
-  }, 20_000);
+  });
 
   it("leaves NO session GUC behind on the pooled connection it used", async () => {
     // SET LOCAL unwinds with the transaction; a session SET would still be

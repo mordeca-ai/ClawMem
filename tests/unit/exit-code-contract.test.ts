@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, setDefaultTimeout } from "bun:test";
 
 /**
  * master-harness-zkjyh — CLI EXIT-CODE CONTRACT.
@@ -31,6 +31,9 @@ import {
   CANARY_SAFE_DIMS,
   type FakeEmbedServer,
 } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const CLI = new URL("../../src/clawmem.ts", import.meta.url).pathname;
 const DIM_A = 512;
@@ -158,7 +161,7 @@ describe("(1) embed abort branches exit non-zero", () => {
     );
     expect(r.stderr).toContain("Force re-embed aborted: could not reach the embedding endpoint");
     expect(r.code).toBe(1);
-  }, 120_000);
+  });
 
   it("dimension changed → exit 1 (\"Embedding dimension changed\")", async () => {
     const v = newVault("dim-changed");
@@ -168,7 +171,7 @@ describe("(1) embed abort branches exit non-zero", () => {
     const r = await withServer({ dim: DIM_B, model: MODEL_A }, srv => runCli(v, ["embed"], srv.url));
     expect(r.stderr).toContain(`Embedding dimension changed (${DIM_A} → ${DIM_B})`);
     expect(r.code).toBe(1);
-  }, 120_000);
+  });
 
   it("mixed embedding models in the vault → exit 1 (\"mixed embedding models\")", async () => {
     const v = newVault("mixed-models");
@@ -192,7 +195,7 @@ describe("(1) embed abort branches exit non-zero", () => {
     const r = await withServer({ dim: DIM_A, model: "m1" }, srv => runCli(v, ["embed"], srv.url));
     expect(r.stderr).toContain("Vault already contains mixed embedding models");
     expect(r.code).toBe(1);
-  }, 120_000);
+  });
 
   it("model changed at the same dimension → exit 1 (\"Embedding model changed\")", async () => {
     const v = newVault("model-changed");
@@ -202,7 +205,7 @@ describe("(1) embed abort branches exit non-zero", () => {
     const r = await withServer({ dim: DIM_A, model: MODEL_B }, srv => runCli(v, ["embed"], srv.url));
     expect(r.stderr).toContain(`Embedding model changed (${MODEL_A} → ${MODEL_B})`);
     expect(r.code).toBe(1);
-  }, 120_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -226,7 +229,7 @@ describe("(2) doctor exits non-zero for an UNPAIRED issue class", () => {
     expect(r.stdout).toContain("vault has MIXED models");
     expect(r.stdout).toMatch(/1 issue\(s\) found/);
     expect(r.code).toBe(1);
-  }, 180_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -247,7 +250,7 @@ describe("(3) embed with failed fragments", () => {
     expect(r.stdout).toMatch(/Embedded \d+ documents \(\d+ fragments, [1-9]\d* failed\)/);
     expect(r.stderr).toContain("failed fragment(s)");
     expect(r.code).toBe(1);
-  }, 120_000);
+  });
 
   it("--lenient → exit 0 on the same partial failure (back-compat)", async () => {
     const v = newVault("partial-lenient");
@@ -259,7 +262,7 @@ describe("(3) embed with failed fragments", () => {
     );
     expect(r.stdout).toMatch(/Embedded \d+ documents \(\d+ fragments, [1-9]\d* failed\)/);
     expect(r.code).toBe(0);
-  }, 120_000);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -276,7 +279,7 @@ describe("(4) --fail-on-empty distinguishes 'no match' from 'ran fine'", () => {
     seedDoc(populated, "a.md", "# Deploy\n\nthe deploy pipeline reads the manifest file and validates its signature.\n");
     const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv => runCli(populated, ["embed"], srv.url));
     expect(r.code).toBe(0);
-  }, 120_000);
+  });
 
   for (const cmd of ["vsearch", "query"] as const) {
     it(`${cmd}: zero results WITHOUT the flag → exit 0 (default unchanged)`, async () => {
@@ -284,21 +287,21 @@ describe("(4) --fail-on-empty distinguishes 'no match' from 'ran fine'", () => {
         runCli(empty, [cmd, "nothing here at all", "--min-score", "0"], srv.url));
       expect(r.stdout).toContain("No results found");
       expect(r.code).toBe(0);
-    }, 120_000);
+    });
 
     it(`${cmd}: zero results WITH --fail-on-empty → exit 2`, async () => {
       const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv =>
         runCli(empty, [cmd, "nothing here at all", "--min-score", "0", "--fail-on-empty"], srv.url));
       expect(r.stdout).toContain("No results found");
       expect(r.code).toBe(2);
-    }, 120_000);
+    });
 
     it(`${cmd}: results WITH --fail-on-empty → exit 0 (flag is not a blanket failure)`, async () => {
       const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv =>
         runCli(populated, [cmd, "deploy pipeline manifest signature", "--min-score", "0", "--fail-on-empty"], srv.url));
       expect(r.stdout).not.toContain("No results found");
       expect(r.code).toBe(0);
-    }, 120_000);
+    });
   }
 });
 
@@ -312,7 +315,7 @@ describe("negative controls: a healthy run still exits 0", () => {
     const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv => runCli(v, ["embed"], srv.url));
     expect(r.stdout).toMatch(/Embedded \d+ documents \(\d+ fragments, 0 failed\)/);
     expect(r.code).toBe(0);
-  }, 120_000);
+  });
 
   it("healthy re-embed (no work) → exit 0", async () => {
     const v = newVault("healthy-nowork");
@@ -321,7 +324,7 @@ describe("negative controls: a healthy run still exits 0", () => {
     const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv => runCli(v, ["embed"], srv.url));
     expect(r.stdout).toContain("All documents already embedded");
     expect(r.code).toBe(0);
-  }, 180_000);
+  });
 
   it("healthy doctor (zero issues) → exit 0", async () => {
     const v = newVault("healthy-doctor");
@@ -331,5 +334,5 @@ describe("negative controls: a healthy run still exits 0", () => {
     const r = await withServer({ dim: DIM_A, model: MODEL_A }, srv => runCli(v, ["doctor"], srv.url));
     expect(r.stdout).toContain("All checks passed.");
     expect(r.code).toBe(0);
-  }, 180_000);
+  });
 });

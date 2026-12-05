@@ -9,11 +9,14 @@
  * fails at runtime hands the decision to the heuristic, and the heuristic must
  * NEVER authorize destructive `supersede` — regardless of the configured policy.
  */
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { runHeavyMaintenanceTick } from "../../src/maintenance.ts";
 import { createTestStore } from "../helpers/test-store.ts";
 import { createMockLLM } from "../helpers/mock-llm.ts";
 import type { Store } from "../../src/store.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const TEST_COLLECTION = "_clawmem";
 
@@ -129,7 +132,7 @@ describe("judge-gated Phase-2 merge gate — production boundary", () => {
   // Fork note (9jyc0): explicit 45s budget — the judge's HTTP_TIMEOUT_MS is 15s, and on
   // hosts where a dead port hangs instead of refusing (WSL2), the "DOWN judge" leg takes
   // the full 15s before falling back to the heuristic. Default 5s budget fails there.
-  }, 45_000);
+  });
 
   it("a WORKING judge verdict authorizes supersede, audit-coupled with the mutation", async () => {
     const existingId = seedScenario();

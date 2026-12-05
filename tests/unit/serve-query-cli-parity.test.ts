@@ -1,9 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.123 — the REAL `clawmem serve` POST /query path, end to end.
@@ -129,7 +132,7 @@ beforeAll(async () => {
     cwd: REPO_ROOT, env: cliEnv(), stdout: "pipe", stderr: "pipe",
   });
   await waitHealthy();
-}, 30_000);
+});
 
 afterAll(async () => {
   if (serve) {
@@ -151,7 +154,7 @@ describe("clawmem serve POST /query (vn4rz.123)", () => {
     expect((await fetch(`${base}/health`)).status).toBe(200);
     const again = await post({ query: "zanzibar protocol", collection: "alpha", limit: 3 });
     expect(again.status).toBe(200);
-  }, 30_000);
+  });
 
   test("collection is optional: absent => unscoped, same hits as `clawmem query` with no -c", async () => {
     const res = await post({ query: "zanzibar protocol", limit: 5 });
@@ -159,7 +162,7 @@ describe("clawmem serve POST /query (vn4rz.123)", () => {
     const served = await res.json() as Array<{ file: string }>;
     expect(served.map(h => h.file).sort()).toEqual(["alpha/zanzibar-alpha.md", "beta/zanzibar-beta.md"]);
     expect(stable(served)).toEqual(stable(await cliQuery(["zanzibar protocol", "-n", "5"])));
-  }, 30_000);
+  });
 
   test("a scoped request matches `clawmem query -c <collection> --json` shape and hits", async () => {
     const res = await post({ query: "zanzibar protocol", collection: "beta", limit: 5 });
@@ -171,7 +174,7 @@ describe("clawmem serve POST /query (vn4rz.123)", () => {
     expect(Object.keys((served as unknown[])[0] as object)).toEqual(
       ["file", "title", "score", "searchScore", "recencyScore", "contentType"],
     );
-  }, 30_000);
+  });
 
   test("session_id applies that session's focus for the one request, then is restored", async () => {
     writeFileSync(join(FOCUS_ROOT, `${SESSION}.focus`), "alpha\n");
@@ -189,7 +192,7 @@ describe("clawmem serve POST /query (vn4rz.123)", () => {
     } finally {
       rmSync(join(FOCUS_ROOT, `${SESSION}.focus`), { force: true });
     }
-  }, 30_000);
+  });
 
   test("a prompt that starts with a dash is a query, not a CLI option", async () => {
     // Parsed as options, "-n zanzibar" would set limit=NaN and answer an EMPTY list.
@@ -197,5 +200,5 @@ describe("clawmem serve POST /query (vn4rz.123)", () => {
     expect(res.status).toBe(200);
     expect((await res.json() as unknown[]).length).toBeGreaterThan(0);
     expect(serve!.exitCode).toBeNull();
-  }, 30_000);
+  });
 });

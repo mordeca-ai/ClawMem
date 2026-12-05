@@ -1,7 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 
 import { LlamaCpp, resetEmbedContextCache } from "../../src/llm.ts";
 import { EMBED_CHARS_PER_TOKEN, FALLBACK_EMBED_CONTEXT_TOKENS } from "../../src/limits.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.42 — bound the embed input at the chokepoint.
@@ -137,7 +140,7 @@ describe("vn4rz.42 A1: oversized embed input is truncated before the fetch", () 
     } finally {
       stub.stop();
     }
-  }, 20_000);
+  });
 
   it("the batch path is bounded identically (every element, not just the first)", async () => {
     const stub = startStubEmbedServer({ contextTokens: DISTINCT_CONTEXT_TOKENS });
@@ -158,7 +161,7 @@ describe("vn4rz.42 A1: oversized embed input is truncated before the fetch", () 
     } finally {
       stub.stop();
     }
-  }, 20_000);
+  });
 });
 
 describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised context", () => {
@@ -185,7 +188,7 @@ describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised cont
       a.stop();
       b.stop();
     }
-  }, 20_000);
+  });
 
   it("the /api/show probe is memoized per (endpoint, model) — one call across many embeds", async () => {
     const stub = startStubEmbedServer({ contextTokens: DISTINCT_CONTEXT_TOKENS });
@@ -197,7 +200,7 @@ describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised cont
     } finally {
       stub.stop();
     }
-  }, 20_000);
+  });
 
   it("an endpoint with no /api/show falls back to the named constant, still bounded", async () => {
     const stub = startStubEmbedServer({ contextTokens: null });
@@ -208,7 +211,7 @@ describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised cont
     } finally {
       stub.stop();
     }
-  }, 20_000);
+  });
 
   it("CLAWMEM_EMBED_MAX_CHARS still wins over the advertised context", async () => {
     process.env.CLAWMEM_EMBED_MAX_CHARS = "512";
@@ -220,7 +223,7 @@ describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised cont
     } finally {
       stub.stop();
     }
-  }, 20_000);
+  });
 });
 
 describe("vn4rz.42 A3: no breaker cascade behind an oversized fragment", () => {
@@ -249,5 +252,5 @@ describe("vn4rz.42 A3: no breaker cascade behind an oversized fragment", () => {
     } finally {
       stub.stop();
     }
-  }, 30_000);
+  });
 });

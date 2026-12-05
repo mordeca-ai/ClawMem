@@ -36,7 +36,7 @@
  * test; the code under test is src/pg/search.ts and it is called for real.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 import pg from "pg";
 import { createPgTestSchema, PG_TEST_SETUP_TIMEOUT_MS, type PgTestSchema } from "./pg-test-schema.ts";
 import { closePool, toVectorLiteral } from "../../src/pg/client.ts";
@@ -48,6 +48,9 @@ import {
   type PgVecEmbedder,
 } from "../../src/pg/search.ts";
 import { PgVecReadModelMismatchError, PgVecSearchTimeoutError } from "../../src/pg/errors.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const URL_ = process.env.CLAWMEM_PG_URL;
 const DIM = 8;
@@ -304,7 +307,7 @@ d("PG vector read path", () => {
     expect(after.map(r => r.displayPath)).toEqual([
       "research/near.md", "research/mid.md", "research/far.md",
     ]);
-  }, 20_000);
+  });
 
   it("leaves NO session GUC behind on the pooled connection it used", async () => {
     // GAP 8. SET LOCAL unwinds with the transaction; a session SET would still

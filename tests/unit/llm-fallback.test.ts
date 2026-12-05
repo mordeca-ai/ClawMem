@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setDefaultTimeout } from "bun:test";
 
 /**
  * Tests for LLM remote fallback behavior:
@@ -19,6 +19,9 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:te
 
 import { LlamaCpp, type LlamaCppConfig } from "../../src/llm.ts";
 import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 function createLlm(overrides: Partial<LlamaCppConfig> = {}): LlamaCpp {
   return new LlamaCpp({
@@ -462,7 +465,7 @@ describe("LLM Remote Fallback", () => {
       // >=750ms.
       expect(elapsed).toBeLessThan(loadScaledBound(500, 749));
       expect(fetchCount).toBeGreaterThanOrEqual(1);
-    }, 10000);
+    });
 
     it("aborts a hung fetch via the threaded signal (returns null, does not hang)", async () => {
       const llm = createLlm();
@@ -485,7 +488,7 @@ describe("LLM Remote Fallback", () => {
 
       expect(result).toBeNull();
       expect(elapsed).toBeLessThan(loadScaledBound(900, 5000)); // aborted at ~150ms, did not hang
-    }, 10000);
+    });
 
     it("an aborted embed does NOT trip the remote-down cooldown", async () => {
       const llm = createLlm();
@@ -511,7 +514,7 @@ describe("LLM Remote Fallback", () => {
       const next = await llm.embed("q2");
       expect(fetchCalled).toBe(true);
       expect(next?.embedding).toEqual([0.1, 0.2]);
-    }, 10000);
+    });
 
     it("skips the LOCAL embed fallback when a deadline signal is set (remote in cooldown) — Medium fix", async () => {
       const llm = createLlm();
@@ -535,6 +538,6 @@ describe("LLM Remote Fallback", () => {
       const result = await llm.embed("q", { signal: AbortSignal.timeout(1000) });
       expect(result).toBeNull();
       expect(embedLocalSpy).not.toHaveBeenCalled();
-    }, 10000);
+    });
   });
 });
