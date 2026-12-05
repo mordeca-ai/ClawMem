@@ -753,13 +753,13 @@ export async function runBatchedEmbed(
   // permanent. Any failure → 'failed' so the worklist retries it, bounded by
   // embed_attempts < 3 (attempts were incremented at markEmbedStart).
   for (let docIdx = 0; docIdx < docTasks.length; docIdx++) {
-    const { hash, path } = docTasks[docIdx]!;
+    const { hash, path, fragments } = docTasks[docIdx]!;
     const stats = perDoc[docIdx]!;
     const mark = async (label: string, fn: () => void) => {
       if (opts.markSafe) await opts.markSafe(label, fn); else fn();
     };
     if (stats.seq0Ok && stats.fail === 0) {
-      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard));
+      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
     } else if (!stats.seq0Ok) {
       // seq=0 failed (or every fragment did) — mark failed so seq=0 gets retried
       await mark("markEmbedFailed", () => s.markEmbedFailed(hash, stats.ok === 0 && stats.fail > 0 ? "all fragments failed" : "primary fragment (seq=0) failed", opts.leaseGuard));
@@ -1287,7 +1287,7 @@ export async function cmdEmbed(args: string[]) {
         // force rebuild at doc 344/4,995 with the index already cleared).
         const docFragsFail = failedFragments - prevFailedFragments;
         if (seq0Succeeded && docFragsFail === 0) {
-          await markSafe("markEmbedSynced", () => s.markEmbedSynced(hash, leaseGuard));
+          await markSafe("markEmbedSynced", () => s.markEmbedSynced(hash, leaseGuard, fragments.length));
         } else if (!seq0Succeeded) {
           await markSafe("markEmbedFailed", () => s.markEmbedFailed(hash, "primary fragment (seq=0) failed", leaseGuard));
         } else {
