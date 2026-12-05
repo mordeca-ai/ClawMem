@@ -409,6 +409,21 @@ type Serve = {
   timings: () => Promise<Timing[]>;
 };
 
+/**
+ * Post a blocked query until a leg has really reached the scan seam, and return that response.
+ * Under load a leg can still be embedding at the deadline and die there, logging nothing, so one
+ * expiry does not prove a scan started (master-harness-vn4rz.157). Every response must be degraded;
+ * the calling test's timeout bounds the loop.
+ */
+async function expireAtScan(s: Serve, query: string, collection?: string) {
+  for (;;) {
+    const res = await s.post(query, collection);
+    expect(res.status).toBe(200);
+    expect(res.body.degraded).toBe(true);
+    if (scanThreads().length > 0) return res;
+  }
+}
+
 async function withServe(
   extra: Record<string, string>,
   fn: (s: Serve) => Promise<void>,
@@ -589,10 +604,10 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
     test("the single-leg shape", async () => {
       await withServe(deadline, async (s) => {
-        const { body } = await s.post(Q_BLOCK);
-        expect(body.degraded).toBe(true);
+        await expireAtScan(s, Q_BLOCK);
         await sleep(600); // Long enough for a fallback leg to have embedded and reached the seam.
-        expect(scanThreads()).toEqual(["worker"]);
+        expect(scanThreads().length).toBeGreaterThan(0);
+        expect(scanThreads()).not.toContain("main");
       });
     }, 60_000);
 
@@ -611,19 +626,17 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(timing!.counts.scope_scans).toBeGreaterThan(0);
       });
       await withServe(deadline, async (s) => {
-        const { body } = await s.post(Q_BLOCK, "alpha");
-        expect(body.degraded).toBe(true);
+        const { body } = await expireAtScan(s, Q_BLOCK, "alpha");
         expect(body.hits.map((h: Hit) => h.file)).toContain("alpha/ferry.md");
         await sleep(600);
-        expect(scanThreads()).toEqual(["worker"]);
+        expect(scanThreads().length).toBeGreaterThan(0);
+        expect(scanThreads()).not.toContain("main");
       });
     }, 90_000);
 
     test("the live-expansion shape", async () => {
       await withServe(deadline, async (s) => {
-        const { status, body } = await s.post(Q_LIVE_BLOCK);
-        expect(status).toBe(200);
-        expect(body.degraded).toBe(true);
+        await expireAtScan(s, Q_LIVE_BLOCK);
         await sleep(600);
         expect(scanThreads().length).toBeGreaterThan(0);
         expect(scanThreads()).not.toContain("main");
@@ -652,10 +665,17 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
     await withServe(
       { CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "120000" },
       async (s) => {
-        // A leg still embedding at the deadline dies at once and leaves nothing behind, so count
-        // what reached the scan rather than assume each expiry did.
+        // Expiry retires every worker of the pool, and each one counts as abandoned until its
+        // `close`, including a leg killed while still embedding, which never reaches the scan.
+        // That close is asynchronous: under load it can land after the next request, which then
+        // sheds with fewer than VEC_DEADLINE_MAX_ABANDONED scans logged (master-harness-vn4rz.157).
+        // So assert the bound, not an exact count: every scan that started is still blocked and
+        // still counted, so past the cap no request starts another and the total never exceeds it.
+        // Nor is the number of expiries needed to reach the cap fixed: a leg that dies embedding
+        // adds nothing, and under load most can. Post until a shed; the test's own timeout bounds
+        // the loop, and with shedding broken it never ends.
         let shed: Awaited<ReturnType<Serve["post"]>> | undefined;
-        for (let i = 0; i < VEC_DEADLINE_MAX_ABANDONED + 4 && !shed; i++) {
+        while (!shed) {
           const res = await s.post(Q_BLOCK);
           if (res.body.degraded_reason === "vec_deadline_shed") shed = res;
           else expect(res.body.degraded_reason).toBe("vec_deadline_expired");
@@ -663,7 +683,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(shed).toBeDefined();
         expect(shed!.status).toBe(200);
         expect(shed!.body.hits.map((h: Hit) => h.file)).toContain("alpha/ferry.md");
-        expect(scanThreads().length).toBe(VEC_DEADLINE_MAX_ABANDONED);
+        expect(scanThreads().length).toBeLessThanOrEqual(VEC_DEADLINE_MAX_ABANDONED);
         const timings = await s.timings();
         expect(timings.at(-1)!.counts.vec_deadline_shed).toBe(1);
       },
@@ -678,12 +698,19 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: String(blockMs),
       },
       async (s) => {
-        for (let i = 0; i < VEC_DEADLINE_MAX_ABANDONED; i++) await s.post(Q_BLOCK);
-        await sleep(blockMs + 2000);
-        // Whether this query itself beats the deadline does not matter here; it must get to try.
-        const back = await s.post(Q_OK);
+        // Count scans that really started, not posts: under load a leg can die while still
+        // embedding and leave nothing to wait for (master-harness-vn4rz.157).
+        while (scanThreads().length < VEC_DEADLINE_MAX_ABANDONED) await s.post(Q_BLOCK);
+        // Then wait on the outcome, not a guess at how long the scans and their `close` take:
+        // once they end the count drops and a query gets to try. If an ended scan kept counting,
+        // every query would shed until the stale cutoff, far past this test's timeout.
+        // Whether that query itself beats the deadline does not matter here.
+        let back = await s.post(Q_OK);
+        while (back.body.degraded_reason === "vec_deadline_shed") {
+          await sleep(250);
+          back = await s.post(Q_OK);
+        }
         expect(back.status).toBe(200);
-        expect(back.body.degraded_reason).not.toBe("vec_deadline_shed");
         expect(scanThreads().length).toBeGreaterThan(VEC_DEADLINE_MAX_ABANDONED - 1);
       },
     );
