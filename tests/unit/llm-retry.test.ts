@@ -1,6 +1,8 @@
-import { describe, expect, it, mock } from "bun:test";
+import { describe, expect, it, mock, setDefaultTimeout } from "bun:test";
 import { withRetryAndFeedback, type ParseOutcome } from "../../src/llm-retry.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 function makeLlm(responses: Array<string | null | Error>) {
   const generate = mock(async (_prompt: string, _opts: unknown) => {
@@ -163,31 +165,41 @@ describe("withRetryAndFeedback", () => {
   });
 
   it("hard-caps wall-clock when the backend IGNORES the abort signal", async () => {
-    // The backend receives the signal but keeps running for 500ms regardless.
-    // The deadline race must terminate the helper at the budget (~30ms), not
-    // at backend completion.
+    // The backend receives the signal but keeps running regardless. The deadline race must
+    // terminate the helper at the budget (30 ms), not at backend completion: the helper's answer
+    // has to arrive while the backend has not finished, an ordering that holds at any host load
+    // (ADR-0213). The stall is long so a regression waits it out and fails on the flag, not a clock.
     let sawAbort = false;
+    let backendFinished = false;
+    let stall: ReturnType<typeof setTimeout> | undefined;
     const generate = mock(async (_prompt: string, opts: { signal?: AbortSignal }) => {
       opts.signal?.addEventListener("abort", () => {
         sawAbort = true;
       });
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await new Promise((resolve) => {
+        stall = setTimeout(resolve, 30_000);
+      });
+      backendFinished = true;
       return { text: '["too-late"]', model: "mock-llm", done: true };
     });
     const started = Date.now();
-    const result = await withRetryAndFeedback({
-      initialPrompt: "P",
-      llm: { generate },
-      maxTokens: 100,
-      maxAttempts: 3,
-      timeoutMs: 30,
-      parse: parseJsonArray,
-    });
-    const elapsed = Date.now() - started;
-    expect(result).toBeNull();
-    expect(generate).toHaveBeenCalledTimes(1);
-    expect(elapsed).toBeLessThan(loadScaledBound(400, 2900)); // not the mock's 3000 ms sleep
-    expect(sawAbort).toBe(true);
+    try {
+      const result = await withRetryAndFeedback({
+        initialPrompt: "P",
+        llm: { generate },
+        maxTokens: 100,
+        maxAttempts: 3,
+        timeoutMs: 30,
+        parse: parseJsonArray,
+      });
+      console.error(`[llm-retry] ignored-abort helper returned after ${Date.now() - started} ms`);
+      expect(backendFinished).toBe(false);
+      expect(result).toBeNull();
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(sawAbort).toBe(true);
+    } finally {
+      clearTimeout(stall);
+    }
   });
 
   it("aborts an abort-aware backend at the deadline and fails open without further attempts", async () => {
@@ -209,10 +221,9 @@ describe("withRetryAndFeedback", () => {
       timeoutMs: 30,
       parse: parseJsonArray,
     });
-    const elapsed = Date.now() - started;
+    console.error(`[llm-retry] abort-aware helper returned after ${Date.now() - started} ms`);
     expect(result).toBeNull();
     expect(sawAbort).toBe(true);
     expect(generate).toHaveBeenCalledTimes(1);
-    expect(elapsed).toBeLessThan(loadScaledBound(400, 2900)); // not the mock's 3000 ms sleep
   });
 });

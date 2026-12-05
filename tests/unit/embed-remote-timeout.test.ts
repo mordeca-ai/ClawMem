@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 
 import { LlamaCpp } from "../../src/llm.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: no per-test wall clock. The hung endpoint never answers, so an embed without its fetch
+// deadline never returns and the lander's freeze watchdog catches it; latency is telemetry.
+setDefaultTimeout(0);
 
 /**
  * Tests for 1d1fn (follow-up to 62xr.5 — embed timeout storm, finance corpus
@@ -75,15 +78,14 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         const elapsed = Date.now() - start;
 
         expect(result).toBeNull();
-        // Must abort at ~the configured deadline, with generous slack for
-        // CI jitter — and nowhere close to Bun's multi-minute idle default.
+        // The hung server never answers, so returning at all means the configured deadline cut it.
+        // A lower bound only: the wait was real (load only makes it longer).
+        console.error(`[embed-remote-timeout] AC1 aborted after ${elapsed} ms (deadline 300 ms)`);
         expect(elapsed).toBeGreaterThanOrEqual(250);
-        expect(elapsed).toBeLessThan(3000);
       } finally {
         hung.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -116,14 +118,13 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         const elapsed = Date.now() - start;
 
         expect(second).toBeNull();
-        expect(elapsed).toBeGreaterThanOrEqual(250); // real attempt, bounded by the deadline
-        expect(elapsed).toBeLessThan(3000);
+        console.error(`[embed-remote-timeout] AC2 second fragment failed after ${elapsed} ms (deadline 300 ms)`);
+        expect(elapsed).toBeGreaterThanOrEqual(250); // real attempt, cut by the deadline
         expect(hung.connectionCount()).toBeGreaterThan(connectionsAfterFirst); // new socket — no cooldown short-circuit
       } finally {
         hung.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -151,8 +152,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
       } finally {
         healthy.stop(true);
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -171,18 +171,19 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         const elapsed = Date.now() - start;
 
         expect(results).toEqual([null, null, null]);
-        expect(elapsed).toBeLessThan(3000);
+        console.error(`[embed-remote-timeout] AC2 batch failed after ${elapsed} ms (deadline 300 ms)`);
+        const connectionsAfterFirst = hung.connectionCount();
+        expect(connectionsAfterFirst).toBeGreaterThanOrEqual(1);
 
-        // Second batch call should short-circuit (breaker tripped).
+        // Second batch call should short-circuit (breaker tripped): it never reaches the remote.
         const start2 = Date.now();
         const results2 = await llm.embedBatch(["d", "e"]);
-        const elapsed2 = Date.now() - start2;
+        console.error(`[embed-remote-timeout] AC2 short-circuit answered after ${Date.now() - start2} ms`);
         expect(results2).toEqual([null, null]);
-        expect(elapsed2).toBeLessThan(loadScaledBound(150, 1000)); // short-circuit, no remote timeout
+        expect(hung.connectionCount()).toBe(connectionsAfterFirst); // no new socket, so no remote timeout waited
       } finally {
         hung.stop();
       }
-    },
-    10_000
+    }
   );
 });

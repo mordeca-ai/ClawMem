@@ -121,7 +121,7 @@ describe("a worker cut during load, on a real Worker", () => {
          import { postWorkerLoaded } from ${JSON.stringify(guardPath)};
          self.onmessage = () => {
            writeFileSync(${JSON.stringify(started)}, "1");
-           Bun.sleepSync(30_000);
+           Bun.sleepSync(3_600_000); // an hour: the host can only exit by not waiting for it
          };
          postWorkerLoaded();`,
       );
@@ -144,7 +144,7 @@ describe("a worker cut during load, on a real Worker", () => {
       const code = await proc.exited;
       expect(code, await stderr).toBe(0);
       expect(existsSync(started)).toBe(true); // the control: the scan did start before the terminate
-      expect(performance.now() - t0).toBeLessThan(20_000);
+      console.error(`[worker-load-guard] host exited after ${Math.round(performance.now() - t0)} ms`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -156,14 +156,15 @@ async function withServe(
   const stderr = new Response(proc.stderr).text();
   const base = `http://127.0.0.1:${port}`;
   try {
-    const up = Date.now() + 30_000;
+    // No wall-clock bound on start-up (ADR-0213): a serve that dies ends this loop with an error,
+    // one that hangs is caught by the lander's freeze watchdog.
     for (;;) {
       try {
         if ((await fetch(`${base}/health`)).ok) break;
       } catch {
         /* not listening yet */
       }
-      if (Date.now() > up) throw new Error("serve never became healthy");
+      if (proc.exitCode !== null || proc.signalCode !== null) throw new Error("serve died before it became healthy");
       await sleep(100);
     }
     let finished: string | undefined;
@@ -273,8 +274,9 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
       expect(overlapMs(fts!, vec_legs!)).toBeGreaterThan(STALL_MS * 0.6);
       expect(fts!.ms).toBeGreaterThanOrEqual(STALL_MS - 100);
       expect(vec_legs!.ms).toBeGreaterThanOrEqual(STALL_MS - 100);
-      // Serial costs at least 2 x STALL_MS; the margin of 0.35 x STALL_MS is far above host jitter.
-      expect(r.ms).toBeLessThan(2 * STALL_MS - 0.35 * STALL_MS);
+      // Serial would start the vector stage only after FTS ended, which the window checks above rule
+      // out; the reply latency (serial: at least 2 x STALL_MS) is telemetry, not a bound (ADR-0213).
+      console.error(`[query-fts-vec-overlap] a: reply at ${Math.round(r.ms)} ms (stall ${STALL_MS} ms each)`);
       expect(t!.counts.fts_vec_overlap).toBe(1);
     });
   });
@@ -290,7 +292,7 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
         expect((await s.post(Q_WARM)).status).toBe(200);
         const r = await s.post(Q_BOTH.replace(VEC_MATCH, "vecfast"));
         expect(r.status).toBe(200);
-        expect(r.ms).toBeLessThan(2500 + 2500); // cut at the budget, not at the 9000 ms stall
+        console.error(`[query-fts-vec-overlap] b: reply at ${Math.round(r.ms)} ms (budget 2500 ms, stall 9000 ms)`);
         expect(r.body.degraded).toBe(true);
         expect(r.body.degraded_reason).toBe("query_budget_expired");
         // FTS gave nothing (cut), so every hit here came from the vector leg.

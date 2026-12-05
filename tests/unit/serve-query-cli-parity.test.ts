@@ -85,14 +85,17 @@ let serve: ReturnType<typeof Bun.spawn> | null = null;
 let base = "";
 
 async function waitHealthy(): Promise<void> {
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
+  // No wall-clock bound on start-up (ADR-0213): a serve that dies ends the wait with an error, one
+  // that hangs is caught by the lander's freeze watchdog.
+  for (;;) {
     try {
       if ((await fetch(`${base}/health`)).ok) return;
     } catch { /* not listening yet */ }
+    if (serve && (serve.exitCode !== null || serve.signalCode !== null)) {
+      throw new Error("clawmem serve died before it became healthy");
+    }
     await Bun.sleep(100);
   }
-  throw new Error("clawmem serve never became healthy");
 }
 
 async function cliQuery(args: string[]): Promise<unknown> {
