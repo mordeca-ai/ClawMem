@@ -4,6 +4,12 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.89 — vec-deadline serve tests wait for a real scan instead of assuming each expiry reached one
+
+The vec-deadline serve tests no longer flake under host load. When the vector deadline expires, every worker in the pool counts as abandoned until its `close` event fires. That includes a leg killed while still embedding, which never reaches the scan and logs nothing. Four tests assumed each expiry meant one scan had started: 'abandoned scans are bounded', 'an abandoned worker stops counting when its scan really ends', and A3's scoped and live-expansion shapes. Under load they failed with too few scans logged, and the first one refused the vn4rz.154 land. They now wait on the observable condition: a new `expireAtScan()` helper posts until a scan is logged, the bounded test posts until a query sheds and asserts at most the cap's number of scans, and the stops-counting test polls until a query is not shed instead of sleeping a fixed time. No timeout was widened. Break→RED: with shedding disabled the bounded test fails, and with a close that never decrements the stops-counting test fails. Interleaved A/B over 4 pairs, load 43-80, pinned core: origin/main 1 failure, fix 0. Test-only change.
+
+---
+
 ## v0.36.88 — clawmem bin/clawmem re-defaults an unset CLAWMEM_LLM_URL to localhost:8089: recall 'expansion off' POSTs every query prompt there (404) and runs fallback expansion
 
 Add CLAWMEM_QUERY_EXPAND=off: query expansion makes no LLM call and reads no cache, and bin/clawmem leaves an unset CLAWMEM_LLM_URL unset.
