@@ -318,6 +318,12 @@ export interface IndexStats {
    * callers that build their own aggregate IndexStats keep compiling.
    */
   frontmatterVocab?: FrontmatterVocabCounts;
+  /**
+   * master-harness-vn4rz.154: changed documents whose body hash stayed the same but whose
+   * embedded frontmatter (title / description / keywords) changed, requeued for re-embed.
+   * Optional for the same reason as frontmatterVocab.
+   */
+  requeuedFrontmatter?: number;
 }
 
 // =============================================================================
@@ -355,6 +361,25 @@ export function shouldExclude(relativePath: string): boolean {
 // =============================================================================
 // Content Hashing
 // =============================================================================
+
+/**
+ * master-harness-vn4rz.154: true when a field that feeds an embedded fragment (title,
+ * description, keywords) differs between `prev` and the row as written now. Read back from
+ * the row rather than recomputed from frontmatter, so "unchanged" means exactly what the
+ * write path stored (undefined leaves a column untouched).
+ */
+export function embeddedFrontmatterChanged(
+  db: Database,
+  docId: number,
+  prev: { title: string; description: string | null; keywords: string | null },
+): boolean {
+  const now = db.prepare("SELECT title, description, keywords FROM documents WHERE id = ?").get(docId) as
+    { title: string; description: string | null; keywords: string | null } | null;
+  if (!now) return false;
+  return now.title !== prev.title
+    || (now.description ?? null) !== (prev.description ?? null)
+    || (now.keywords ?? null) !== (prev.keywords ?? null);
+}
 
 export function hashContent(content: string): string {
   return createHash("sha256").update(content, "utf-8").digest("hex");
@@ -804,8 +829,8 @@ export async function indexCollection(
         applyInvalidation(existing.id, meta, now);
 
         const prev = store.db.prepare(
-          "SELECT hash, title, domain, workstream, tags, content_type, review_by, authored_at FROM documents WHERE id = ?"
-        ).get(existing.id) as { hash: string; title: string; domain: string | null; workstream: string | null; tags: string | null; content_type: string; review_by: string | null; authored_at: string | null } | null;
+          "SELECT hash, title, domain, workstream, tags, content_type, review_by, authored_at, description, keywords FROM documents WHERE id = ?"
+        ).get(existing.id) as { hash: string; title: string; domain: string | null; workstream: string | null; tags: string | null; content_type: string; review_by: string | null; authored_at: string | null; description: string | null; keywords: string | null } | null;
 
         // "Unchanged" per field mirrors what the normal path would write: fields
         // the normal path leaves untouched (undefined) count as unchanged.
@@ -848,6 +873,20 @@ export async function indexCollection(
 
         // Update content_hash for next incremental check
         store.db.prepare("UPDATE documents SET content_hash = ?, origin = ? WHERE id = ?").run(contentHash, rowOrigin, existing.id);
+
+        // master-harness-vn4rz.154: vectors are keyed on the BODY hash, but title, description
+        // and keywords are embedded too (s1lli / 65amk frontmatter fragments). A frontmatter-
+        // only edit keeps the body hash, so the reset_embed_on_hash_change trigger never fires
+        // and the stale fragments stayed live (a repaired description was still served from
+        // its truncated predecessor). Requeue the hash; the embedder rebuilds every fragment
+        // and markEmbedSynced prunes seqs the new layout no longer produces. State-only: the
+        // indexer does not hold the embedding lease, so it never deletes vectors itself.
+        if (prev !== null && docHash === prev.hash && embeddedFrontmatterChanged(store.db, existing.id, prev)) {
+          store.db.prepare(
+            "UPDATE documents SET embed_state = 'pending', embed_attempts = 0, embed_error = NULL WHERE hash = ? AND active = 1"
+          ).run(docHash);
+          stats.requeuedFrontmatter = (stats.requeuedFrontmatter ?? 0) + 1;
+        }
 
         // Defer A-MEM enrichment until after commit
         enrichQueue.push({ docId: existing.id, isNew: false });

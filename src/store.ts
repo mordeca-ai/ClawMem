@@ -1874,7 +1874,7 @@ export type Store = {
 
   // Embed state tracking
   markEmbedStart: (hash: string, leaseGuard?: LeaseGuard) => void;
-  markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard) => void;
+  markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard, fragmentCount?: number) => void;
   /** Targeted re-embed (master-harness-5n0ew): put these hashes' active docs back on the worklist. */
   requeueEmbeds: (hashes: string[], leaseGuard?: LeaseGuard) => number;
   markEmbedFailed: (hash: string, error: string, leaseGuard?: LeaseGuard) => void;
@@ -2156,13 +2156,14 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
         db.prepare(`UPDATE documents SET embed_state = 'pending', embed_error = NULL, embed_attempts = COALESCE(embed_attempts, 0) + 1 WHERE hash = ? AND active = 1`).run(hash);
       }).immediate();
     },
-    markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard) => {
+    markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard, fragmentCount?: number) => {
       // Success resets the retry budget: embed_attempts counts CONSECUTIVE failures
       // of the current content, so a successful (re-)embed must clear it — otherwise
       // a doc re-embedded many times (repeated content edits) accumulates attempts
       // and is wrongly excluded by the worklist's `embed_attempts < 3` guard.
       db.transaction(() => {
         assertLeaseHeld(db, leaseGuard);
+        if (fragmentCount !== undefined) pruneFragmentsFrom(db, hash, fragmentCount);
         db.prepare(`UPDATE documents SET embed_state = 'synced', embed_attempts = 0, embed_error = NULL WHERE hash = ? AND active = 1`).run(hash);
       }).immediate();
     },
@@ -5652,6 +5653,25 @@ export function clearAllEmbeddings(db: Database, leaseGuard?: LeaseGuard): void 
  * rows, so that row's description/keywords decide the hash's frontmatter fragments.
  * Shared by the backfill planner (dry run) and its writer so both apply ONE rule.
  */
+/**
+ * master-harness-vn4rz.154: drop a hash's fragment rows at seq >= `fragmentCount` (both
+ * content_vectors and the vectors_vec entry). A same-hash re-embed upserts seqs
+ * 0..n-1 only, so when the new layout has fewer fragments (a description or keywords
+ * fragment removed) the old tail would otherwise stay searchable. Runs inside the
+ * caller's lease-fenced transaction (markEmbedSynced). Returns the rows removed.
+ */
+export function pruneFragmentsFrom(db: Database, hash: string, fragmentCount: number): number {
+  const stale = db.prepare(`SELECT seq FROM content_vectors WHERE hash = ? AND seq >= ?`).all(hash, fragmentCount) as { seq: number }[];
+  if (stale.length === 0) return 0;
+  const hasVecTable = !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vectors_vec'`).get();
+  if (hasVecTable) {
+    const delVec = db.prepare(`DELETE FROM vectors_vec WHERE hash_seq = ?`);
+    for (const { seq } of stale) delVec.run(`${hash}_${seq}`);
+  }
+  db.prepare(`DELETE FROM content_vectors WHERE hash = ? AND seq >= ?`).run(hash, fragmentCount);
+  return stale.length;
+}
+
 export function canonicalActiveDocIdForHash(db: Database, hash: string): number | null {
   const row = db.prepare(
     `SELECT id FROM documents WHERE hash = ? AND active = 1 ORDER BY collection || '/' || path LIMIT 1`
