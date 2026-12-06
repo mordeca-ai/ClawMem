@@ -2028,6 +2028,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
     allRanked,
     (q, docs) => timer.time("rerank", async () => {
       if (!budget) return s.rerank(q, docs, DEFAULT_RERANK_MODEL);
+      budget.stageStarted("rerank"); // a no-op outside the r4qjk.794 test seam
       // The budget replaces rerank's 60 s fetch bound; a cut leaves the fused order (fuseAndRerank).
       try {
         return await withinBudget(budget, "rerank", signal =>

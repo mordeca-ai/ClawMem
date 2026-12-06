@@ -90,14 +90,27 @@ export class QueryBudgetExpired extends Error {
 
 export class QueryBudget {
   readonly totalMs: number;
-  private readonly deadline: number;
+  /**
+   * The stage whose start starts this budget's clock, or null (the clock runs from arrival). Set
+   * only by the CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE seam; see queryBudgetTestClockStage.
+   */
+  readonly testClockStage: string | null;
+  /** NaN while a test-deferred clock has not started. */
+  private deadline: number;
   private readonly now: () => number;
+  private readonly clockStartListeners: (() => void)[] = [];
 
   /** `arrivedAt` is a `now()` reading taken when the request arrived. */
-  constructor(totalMs: number, arrivedAt?: number, now: () => number = () => performance.now()) {
+  constructor(
+    totalMs: number,
+    arrivedAt?: number,
+    now: () => number = () => performance.now(),
+    testClockStage: string | null = null,
+  ) {
     this.totalMs = totalMs;
     this.now = now;
-    this.deadline = (arrivedAt ?? now()) + totalMs;
+    this.testClockStage = testClockStage;
+    this.deadline = testClockStage ? Number.NaN : (arrivedAt ?? now()) + totalMs;
   }
 
   /** The budget CLAWMEM_QUERY_BUDGET_MS asks for, or null when it is off. */
@@ -106,15 +119,41 @@ export class QueryBudget {
     env: Record<string, string | undefined> = process.env,
   ): QueryBudget | null {
     const ms = queryBudgetMs(env);
-    return ms > 0 ? new QueryBudget(ms, arrivedAt) : null;
+    return ms > 0 ? new QueryBudget(ms, arrivedAt, undefined, queryBudgetTestClockStage(env)) : null;
+  }
+
+  /** False only while a test-deferred clock waits for its stage. */
+  clockRunning(): boolean {
+    return !Number.isNaN(this.deadline);
+  }
+
+  /**
+   * The pipeline calls this as `stage` begins. A no-op unless the test seam deferred this budget's
+   * clock to that stage; the clock then starts with the whole budget left.
+   */
+  stageStarted(stage: string): void {
+    if (this.testClockStage !== stage || this.clockRunning()) return;
+    this.deadline = this.now() + this.totalMs;
+    for (const listener of this.clockStartListeners.splice(0)) listener();
+  }
+
+  /** Runs `listener` when a test-deferred clock starts. Never called for a clock that runs from arrival. */
+  onClockStart(listener: () => void): void {
+    if (!this.clockRunning()) this.clockStartListeners.push(listener);
   }
 
   /** Milliseconds since arrival, unclamped: how much of the budget the queue wait already took. */
   elapsedMs(): number {
+    if (!this.clockRunning()) return 0;
     return this.now() - (this.deadline - this.totalMs);
   }
 
+  /**
+   * What is left. A test-deferred clock that has not started bounds nothing yet, so it reads as the
+   * largest delay a timer can hold: no stage before the named one can be cut by it.
+   */
   remainingMs(): number {
+    if (!this.clockRunning()) return QUERY_BUDGET_MAX_MS;
     return Math.max(0, this.deadline - this.now());
   }
 
@@ -170,6 +209,24 @@ export function queryBudgetTestStall(
   const match = env.CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH;
   if (match && !query.includes(match)) return;
   Bun.sleepSync(ms);
+}
+
+/**
+ * Test seam (master-harness-r4qjk.794), a no-op unless set; nothing in production sets it.
+ *
+ *   CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE  the budget's clock starts when this stage starts
+ *                                          ("rerank"), not at the request's arrival
+ *
+ * A budget timed from arrival cuts whichever stage the host's speed puts at its end, so a test that
+ * means to cut rerank raced every stage before it: under CPUQuota=15% a 2000 ms budget ran out
+ * before rerank was ever called. With the clock held until the named stage, every stage before it
+ * sees the whole budget left, and the cut lands in that stage on any host.
+ */
+export function queryBudgetTestClockStage(
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const stage = env.CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE?.trim();
+  return stage ? stage : null;
 }
 
 /**
@@ -255,23 +312,32 @@ export function submitWithBudget<T>(o: {
     () => undefined,
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false; // the pipeline answered: a clock that starts after this arms nothing
   const early = new Promise<T>((resolve) => {
     const fire = (answer: () => Promise<T>) => {
       if (answered) return;
       answered = true;
       void answer().then(resolve);
     };
-    timer = setTimeout(() => {
+    const atBudget = () => {
       if (!started) fire(o.unstarted);
       else timer = setTimeout(() => fire(o.grace), graceMs);
-    }, o.budget.remainingMs());
+    };
+    if (o.budget.clockRunning()) timer = setTimeout(atBudget, o.budget.remainingMs());
+    // A test-deferred clock (queryBudgetTestClockStage): the budget is timed from its stage's start.
+    else
+      o.budget.onClockStart(() => {
+        if (!settled) timer = setTimeout(atBudget, o.budget.remainingMs());
+      });
   });
   const settle = (v: T): T => {
+    settled = true;
     clearTimeout(timer);
     return v;
   };
   const result = Promise.race([
     run.then(settle, (e) => {
+      settled = true;
       clearTimeout(timer);
       throw e;
     }),

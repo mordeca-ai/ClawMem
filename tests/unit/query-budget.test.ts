@@ -67,6 +67,40 @@ describe("QueryBudget", () => {
     expect(b.expired()).toBe(true);
     expect(b.remainingMs()).toBe(0);
   });
+
+  it("a test-deferred clock bounds nothing until its stage starts, then counts from there (r4qjk.794)", () => {
+    let now = 1000;
+    const b = new QueryBudget(500, 0, () => now, "rerank");
+    let started = 0;
+    b.onClockStart(() => started++);
+    now = 9000; // far past arrival + budget: a clock from arrival would have expired
+    expect(b.clockRunning()).toBe(false);
+    expect(b.expired()).toBe(false);
+    expect(b.remainingMs()).toBe(QUERY_BUDGET_MAX_MS);
+    expect(b.elapsedMs()).toBe(0);
+    b.stageStarted("fts"); // another stage leaves it held
+    expect(b.clockRunning()).toBe(false);
+    b.stageStarted("rerank");
+    expect(started).toBe(1);
+    expect(b.remainingMs()).toBe(500);
+    now = 9300;
+    expect(b.remainingMs()).toBe(200);
+    b.stageStarted("rerank"); // a second start does not reset it
+    expect(b.remainingMs()).toBe(200);
+    expect(started).toBe(1);
+    now = 9500;
+    expect(b.expired()).toBe(true);
+  });
+
+  it("fromEnv defers the clock only when the seam names a stage", () => {
+    const off = QueryBudget.fromEnv(0, { CLAWMEM_QUERY_BUDGET_MS: "10" })!;
+    expect(off.testClockStage).toBeNull();
+    expect(off.clockRunning()).toBe(true);
+    const on = QueryBudget.fromEnv(0, { CLAWMEM_QUERY_BUDGET_MS: "10", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: " rerank " })!;
+    expect(on.testClockStage).toBe("rerank");
+    expect(on.clockRunning()).toBe(false);
+    expect(QueryBudget.fromEnv(0, { CLAWMEM_QUERY_BUDGET_MS: "0", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank" })).toBeNull();
+  });
 });
 
 describe("withinBudget", () => {
@@ -184,6 +218,68 @@ describe("submitWithBudget", () => {
     expect(await sub.result).toBe("spent");
     expect(ran).toBe(false);
     expect(unstarted).toBe(1);
+  });
+
+  it("with a test-deferred clock, answers at budget + grace counted from the stage's start (r4qjk.794)", async () => {
+    // The pipeline ignores the budget, and its stage starts only after a budget timed from arrival
+    // would have ended. The answer waits for that start, then comes at budget + grace.
+    const b = new QueryBudget(40, undefined, undefined, "rerank");
+    let stageStarted = false;
+    let answeredBeforeStage = false;
+    let unstarted = 0;
+    let grace = 0;
+    const sub = submitWithBudget<string>({
+      budget: b,
+      queue: Promise.resolve(),
+      run: async () => {
+        await sleep(300);
+        stageStarted = true;
+        b.stageStarted("rerank");
+        await sleep(LATE_MS);
+        return "late";
+      },
+      unstarted: async () => {
+        unstarted++;
+        return "spent";
+      },
+      grace: async () => {
+        grace++;
+        answeredBeforeStage = !stageStarted;
+        return "grace";
+      },
+      empty: () => "empty",
+      graceMs: 60,
+    });
+    expect(await sub.result).toBe("grace");
+    // An ordering, not a latency bound: the grace answer came only after the stage started the clock.
+    expect(answeredBeforeStage).toBe(false);
+    expect(grace).toBe(1);
+    expect(unstarted).toBe(0);
+    expect(await sub.tail).toBeUndefined();
+  });
+
+  it("with a test-deferred clock that never starts, the pipeline's own answer stands", async () => {
+    const b = new QueryBudget(20, undefined, undefined, "rerank");
+    let grace = 0;
+    const sub = submitWithBudget<string>({
+      budget: b,
+      queue: Promise.resolve(),
+      run: async () => {
+        await sleep(200); // ten budgets long: a clock from arrival would have answered "grace"
+        return "ran";
+      },
+      unstarted: async () => "spent",
+      grace: async () => {
+        grace++;
+        return "grace";
+      },
+      empty: () => "empty",
+      graceMs: 20,
+    });
+    expect(await sub.result).toBe("ran");
+    b.stageStarted("rerank"); // a start after the answer arms nothing
+    await sleep(200);
+    expect(grace).toBe(0);
   });
 
   it("passes a pipeline's own failure through and still frees the queue", async () => {
@@ -663,7 +759,9 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
     rerankCalls = 0;
     rerankAborts = 0;
     try {
-      await withServe({ CLAWMEM_QUERY_BUDGET_MS: BUDGET(budget) }, async (s) => {
+      // The budget's clock starts when rerank does (r4qjk.794): timed from arrival, it ran out in the
+      // stages before rerank on a throttled host, and rerank was never called.
+      await withServe({ CLAWMEM_QUERY_BUDGET_MS: BUDGET(budget), CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank" }, async (s) => {
         // Cold start (store, workers) is not what this test times: warm with a fast rerank.
         rerankDelayMs = 0;
         await s.post(Q_OK);
@@ -899,12 +997,13 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
     // A directory as the seam's log path makes every worker leg throw a plain (non-fatal) error.
     // Rerank then outlasts the budget. The hook counts vec_leg_failed toward its DOWN streak, so
     // the reply must keep it; the timing row counts both reasons.
-    // A cold vector worker can take seconds on a loaded host and ate a 2000 ms budget before the leg
-    // could fail (vn4rz.135 F9), so the budget is 4000 ms and the rerank outlasts it by far.
+    // The leg must fail before the budget runs out. Timed from arrival, a slow vector worker ate the
+    // budget first on a loaded host (vn4rz.135 F9 at 2000 ms; at 4000 ms under CPUQuota=15%,
+    // r4qjk.794), so the clock starts when rerank does: the leg has failed by then on any host.
     rerankDelayMs = 9000;
     try {
       await withServe(
-        { CLAWMEM_QUERY_BUDGET_MS: "4000", CLAWMEM_VEC_SCAN_TEST_LOG: ROOT },
+        { CLAWMEM_QUERY_BUDGET_MS: "2000", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank", CLAWMEM_VEC_SCAN_TEST_LOG: ROOT },
         async (s) => {
           // Cold start must not eat the budget before the vector stage runs: warm with a fast rerank.
           rerankDelayMs = 0;
