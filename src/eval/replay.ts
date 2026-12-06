@@ -43,6 +43,16 @@ export async function createEvalSession(): Promise<EvalSession> {
   };
 }
 
+/**
+ * The MCP SDK gives every request a 60000 ms deadline and fails it with -32001 "Request timed
+ * out", which reaches a caller as an unhandled error between tests. The deadline is a wall clock
+ * on how loaded the host is: this client and its server share a process over an in-memory
+ * transport, so a slow `query` is a slow host, never a lost reply (master-harness-r4qjk.788,
+ * ADR-0213). The largest delay setTimeout can hold (2^31 - 1 ms) turns the deadline off in
+ * practice; passing 0 or Infinity would fire it at once.
+ */
+export const EVAL_REQUEST_NO_DEADLINE_MS = 2 ** 31 - 1;
+
 export interface ReplayOutcome {
   /** Ordered displayPaths (`collection/path`) exactly as the tool returned them. */
   orderedPaths: string[];
@@ -69,7 +79,9 @@ export async function replayQueryExample(
   if (example.collection) args.collection = example.collection;
 
   const t0 = performance.now();
-  const res = await client.callTool({ name: "query", arguments: args }) as {
+  const res = await client.callTool({ name: "query", arguments: args }, undefined, {
+    timeout: EVAL_REQUEST_NO_DEADLINE_MS,
+  }) as {
     structuredContent?: { results?: { path?: string }[] };
   };
   const elapsedMs = performance.now() - t0;

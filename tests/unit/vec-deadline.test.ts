@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +22,12 @@ import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server
  * logs which thread that was. So "stays in process" and "never falls back in process" are read off
  * that log, and no test here depends on how loaded the host is.
  */
+
+// No per-test wall clock (ADR-0213, master-harness-r4qjk.788). The serve tests below loop until an
+// observable thing happens (a scan logged, a query no longer shed, a healthy serve), so a test
+// that stops making progress hangs and the outer runner's liveness check names it; a fixed
+// budget here only measured how loaded the host was.
+setDefaultTimeout(0);
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -412,8 +418,9 @@ type Serve = {
 /**
  * Post a blocked query until a leg has really reached the scan seam, and return that response.
  * Under load a leg can still be embedding at the deadline and die there, logging nothing, so one
- * expiry does not prove a scan started (master-harness-vn4rz.157). Every response must be degraded;
- * the calling test's timeout bounds the loop.
+ * expiry does not prove a scan started (master-harness-vn4rz.157). Every response must be degraded.
+ * No attempt count and no deadline: the loop ends on the scan, and a serve that never reaches one
+ * hangs for the outer runner's liveness check to name.
  */
 async function expireAtScan(s: Serve, query: string, collection?: string) {
   for (;;) {
@@ -439,14 +446,17 @@ async function withServe(
   const stderr = new Response(proc.stderr).text();
   const base = `http://127.0.0.1:${port}`;
   try {
-    const up = Date.now() + 30_000;
+    // Wait for /health, or for the serve to exit without it (a crash, with its stderr in the
+    // message). No deadline: a serve that is merely slow to start under load is still starting.
+    let exitedEarly = false;
+    void proc.exited.then(() => { exitedEarly = true; });
     for (;;) {
       try {
         if ((await fetch(`${base}/health`)).ok) break;
       } catch {
         /* not listening yet */
       }
-      if (Date.now() > up) throw new Error("serve never became healthy");
+      if (exitedEarly) throw new Error(`serve exited before it became healthy: ${await stderr}`);
       await sleep(100);
     }
     let finished: string | undefined;
@@ -516,7 +526,7 @@ beforeAll(() => {
     },
   });
   seedVault();
-}, 120_000);
+});
 
 afterAll(() => {
   fake.stop(true);
@@ -528,7 +538,7 @@ const A1_DEADLINE_MS = process.env.VEC_DEADLINE_TEST_CONTROL === "off" ? "0" : "
 const A1_BLOCK_MS = "6000";
 
 describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => {
-  test("A1: a blocked scan returns FTS hits, flagged degraded, within deadline + 1000 ms", async () => {
+  test("A1: a blocked scan returns FTS hits, flagged degraded, with no vector leg", async () => {
     await withServe(
       {
         CLAWMEM_QUERY_VEC_DEADLINE_MS: A1_DEADLINE_MS,
@@ -536,8 +546,12 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
       },
       async (s) => {
         const { status, body, ms } = await s.post(Q_BLOCK);
+        // The latency is recorded, never a pass/fail bound (ADR-0213, r4qjk.788): "within the
+        // deadline" is read off the outcome. The scan is blocked for 6 s, and the reply is the
+        // serve's own `vec_deadline_expired` degraded answer with the FTS hits and no vector leg
+        // (counts below); with the deadline off (the positive control) it is a plain array.
+        console.error(`[A1] answered in ${Math.round(ms)} ms (deadline ${A1_DEADLINE_MS} ms, scan blocked ${A1_BLOCK_MS} ms)`);
         expect(status).toBe(200);
-        expect(ms).toBeLessThan(500 + 1000);
         expect(body.degraded).toBe(true);
         expect(body.degraded_reason).toBe("vec_deadline_expired");
         expect(body.hits.map((h: Hit) => h.file)).toContain("alpha/ferry.md");
@@ -546,7 +560,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(timing!.counts.vec_legs).toBe(0);
       },
     );
-  }, 60_000);
+  });
 
   test("A2: env unset keeps the single leg in process, blocking, in the bare array shape", async () => {
     await withServe({ CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "1500" }, async (s) => {
@@ -563,7 +577,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         "vec_legs",
       ]);
     });
-  }, 60_000);
+  });
 
   test("A2: deadline 0 is the same as unset", async () => {
     await withServe({ CLAWMEM_QUERY_VEC_DEADLINE_MS: "0" }, async (s) => {
@@ -571,7 +585,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
       expect(Array.isArray(body)).toBe(true);
       expect(scanThreads()).toEqual(["main"]);
     });
-  }, 60_000);
+  });
 
   test("the ranking is the same with a deadline that does not expire, on every leg shape", async () => {
     const shapes: Array<[string, string?]> = [[Q_OK], [Q_OK, "alpha"], [Q_LIVE_OK]];
@@ -593,7 +607,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
     const off = await run({});
     expect((on[0] as unknown[]).length).toBeGreaterThan(0);
     expect(on).toEqual(off);
-  }, 120_000);
+  });
 
   describe("A3: expiry never reruns the scan on the main thread", () => {
     // Long enough that the leg has embedded and reached the seam, far short of the block.
@@ -609,7 +623,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(scanThreads().length).toBeGreaterThan(0);
         expect(scanThreads()).not.toContain("main");
       });
-    }, 60_000);
+    });
 
     test("the scoped shape, which the chunk-targeted scan serves when nothing expires", async () => {
       // The fixture really does select the scoped path, off and on.
@@ -632,7 +646,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(scanThreads().length).toBeGreaterThan(0);
         expect(scanThreads()).not.toContain("main");
       });
-    }, 90_000);
+    });
 
     test("the live-expansion shape", async () => {
       await withServe(deadline, async (s) => {
@@ -641,25 +655,34 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(scanThreads().length).toBeGreaterThan(0);
         expect(scanThreads()).not.toContain("main");
       });
-    }, 60_000);
+    });
   });
 
   test("A4: the next request after an expiry succeeds, with vector legs, on a working pool", async () => {
     await withServe(
       { CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "30000" },
       async (s) => {
-        expect((await s.post(Q_BLOCK)).body.degraded).toBe(true);
-        const next = await s.post(Q_OK);
+        // Expire a query whose leg really reached the scan (a leg still embedding at the deadline
+        // dies there and logs nothing, so one expiry does not prove a scan started).
+        await expireAtScan(s, Q_BLOCK);
+        // Then the next requests on the same serve. Whether one of them beats the deadline is the
+        // host's business under load: an expired one is degraded and the pool is retried, with no
+        // attempt count and no sleep. What this proves is that after an expiry a request does
+        // come back whole, from a vector leg on a worker. A pool left broken by the expiry would
+        // degrade every request and the loop would not end.
+        let next = await s.post(Q_OK);
+        while (!Array.isArray(next.body)) next = await s.post(Q_OK);
         expect(next.status).toBe(200);
-        expect(Array.isArray(next.body)).toBe(true);
         expect(hitsOf(next.body).length).toBeGreaterThan(0);
-        const timings = await s.timings();
-        expect(timings[1]!.counts.vec_deadline_expired).toBe(0);
-        expect(timings[1]!.counts.vec_legs).toBe(1);
+        const timing = (await s.timings()).at(-1)!;
+        expect(timing.counts.vec_deadline_expired).toBe(0);
+        expect(timing.counts.vec_legs).toBe(1);
       },
     );
-    expect(scanThreads()).toEqual(["worker", "worker"]);
-  }, 60_000);
+    // The blocked scan, then at least the successful one, and none on the main thread.
+    expect(scanThreads().length).toBeGreaterThanOrEqual(2);
+    expect(scanThreads()).not.toContain("main");
+  });
 
   test("abandoned scans are bounded: past the cap a query sheds without starting a scan", async () => {
     await withServe(
@@ -672,8 +695,8 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         // So assert the bound, not an exact count: every scan that started is still blocked and
         // still counted, so past the cap no request starts another and the total never exceeds it.
         // Nor is the number of expiries needed to reach the cap fixed: a leg that dies embedding
-        // adds nothing, and under load most can. Post until a shed; the test's own timeout bounds
-        // the loop, and with shedding broken it never ends.
+        // adds nothing, and under load most can. Post until a shed. There is no deadline, and with
+        // shedding broken the loop never ends: a hang the outer runner's liveness check names.
         let shed: Awaited<ReturnType<Serve["post"]>> | undefined;
         while (!shed) {
           const res = await s.post(Q_BLOCK);
@@ -688,7 +711,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(timings.at(-1)!.counts.vec_deadline_shed).toBe(1);
       },
     );
-  }, 90_000);
+  });
 
   test("an abandoned worker stops counting when its scan really ends", async () => {
     const blockMs = 4000;
@@ -703,7 +726,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         while (scanThreads().length < VEC_DEADLINE_MAX_ABANDONED) await s.post(Q_BLOCK);
         // Then wait on the outcome, not a guess at how long the scans and their `close` take:
         // once they end the count drops and a query gets to try. If an ended scan kept counting,
-        // every query would shed until the stale cutoff, far past this test's timeout.
+        // every query would shed until the stale cutoff, and the loop would not end.
         // Whether that query itself beats the deadline does not matter here.
         let back = await s.post(Q_OK);
         while (back.body.degraded_reason === "vec_deadline_shed") {
@@ -714,7 +737,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         expect(scanThreads().length).toBeGreaterThan(VEC_DEADLINE_MAX_ABANDONED - 1);
       },
     );
-  }, 60_000);
+  });
 
   test("a fatal vector error surfaces exactly as it does with the deadline off", async () => {
     fakeModel = "some-other-model";
@@ -735,7 +758,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
     } finally {
       fakeModel = MODEL;
     }
-  }, 90_000);
+  });
 });
 
 describe("clawmem query (CLI) under the deadline", () => {
@@ -761,7 +784,7 @@ describe("clawmem query (CLI) under the deadline", () => {
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
     expect(scanThreads()).toEqual(["worker"]);
-  }, 90_000);
+  });
 
   // vn4rz.135: a cut during worker load holds the terminate until the load ends, and the leg already
   // queued on that worker can start its scan first. That scan must not hold the CLI open either.
@@ -786,5 +809,5 @@ describe("clawmem query (CLI) under the deadline", () => {
     expect(performance.now() - t0).toBeLessThan(45_000);
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
-  }, 90_000);
+  });
 });

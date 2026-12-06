@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * HORMA-1 offline eval harness (BACKLOG Source 35, P1 first build).
@@ -24,6 +24,12 @@ import { hashContent } from "../../src/indexer.ts";
 import { computeDocMetrics, mean, p95 } from "../../src/eval/metrics.ts";
 import { parseGoldFile, resolveGoldExamples, GoldFileError } from "../../src/eval/gold.ts";
 import { runEval, resolveRetrievedDocId, EvalIntegrityError } from "../../src/eval/run.ts";
+
+// No per-test wall clock (ADR-0213, master-harness-r4qjk.788): runEval end-to-end builds a real MCP
+// server and runs the real `query` handler, which took 16+ s per test at load ~52 and then tripped
+// the MCP SDK's own 60000 ms request deadline (-32001, now off in src/eval/replay.ts). Liveness is
+// the outer runner's job; a fixed budget here only measured how loaded the host was.
+setDefaultTimeout(0);
 
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
 const TEST_ROOT = mkdtempSync(join(tmpdir(), "clawmem-eval-harness-"));

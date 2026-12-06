@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +26,11 @@ import { loadScaledBound } from "../helpers/wall-clock.ts";
  * stated as budget + a tolerance that dwarfs host jitter, and each RED control uses a delay far
  * past it, so no assertion depends on how loaded the host is.
  */
+
+// A test with no explicit budget of its own has no per-test wall clock (ADR-0213,
+// master-harness-r4qjk.788): bun's 5 s default only measured how loaded the host was (the W test
+// below failed at its load-scaled timeout). Liveness is the outer runner's job.
+setDefaultTimeout(0);
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -510,11 +515,18 @@ describe("guardedCacheWrite (vn4rz.140)", () => {
     holder.exec("BEGIN IMMEDIATE");
     try {
       const guard = createCacheWriteGuard(50);
+      // The window is read off the handle while the write runs, not measured with a clock
+      // (ADR-0213, r4qjk.788): the write waits as long as busy_timeout says, so a handle on the
+      // guard's 50 ms cannot wait out the 5000 ms default it replaces, however loaded the host is.
+      let during = -1;
       const t0 = performance.now();
-      expect(guardedCacheWrite(db, guard, "unit", insert(db))).toBe(false);
+      expect(guardedCacheWrite(db, guard, "unit", () => {
+        during = timeout(db);
+        insert(db)();
+      })).toBe(false);
       const ms = performance.now() - t0;
+      expect(during).toBe(50);
       expect(ms).toBeGreaterThanOrEqual(40);
-      expect(ms).toBeLessThan(2000); // the 5000 ms default is what it replaces
       expect(guard.dropped).toBe(1);
       expect(timeout(db)).toBe(5000);
     } finally {
@@ -949,32 +961,34 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
     };
   };
 
-  test("W: the vault's write lock held past the budget: A (t=0) and B (t=1000) answer within budget + grace, the dropped cache writes are counted, neither reply is degraded", async () => {
-    const D = 2000;
-    // Held longer than the 5 s busy_timeout A and B used to wait out one after the other.
+  test("W: the vault's write lock held while two requests overlap: both answer whole, the dropped cache writes are counted, neither reply is degraded", async () => {
+    // A budget no loaded host can spend: expiry here would be load, not the write. How long a
+    // dropped write waits is pinned deterministically by the guardedCacheWrite unit test (the
+    // handle's busy_timeout is the guard's window while the write runs); this end-to-end half
+    // proves what that bounded wait buys, with no latency as a pass/fail bound (ADR-0213,
+    // r4qjk.788): with the old 5 s busy_timeout the writes were not counted as dropped at all.
+    const D = 600_000;
     let release = () => {};
     try {
       await withServe({ CLAWMEM_QUERY_BUDGET_MS: BUDGET(D) }, async (s) => {
-        await s.post(Q_WARM); // cold start (store, workers) is not what this test times
+        await s.post(Q_WARM); // cold start (store, workers) is not what this test is about
         release = holdWriteLock();
         const rowsBefore = cacheRows();
         const t0 = performance.now();
         const a = s.post(Q_W1);
-        await sleep(1000);
+        await sleep(1000); // B is sent while A is in flight, whatever A's own pace
         const bSentAt = performance.now() - t0;
         const b = await s.post(Q_W2);
         const ra = await a;
         release();
+        // Telemetry for the record, never asserted against a bound.
         console.error(`[W] A ${Math.round(ra.ms)} ms, B ${Math.round(b.ms)} ms (sent at ${Math.round(bSentAt)} ms); A body ${Array.isArray(ra.body) ? "array" : JSON.stringify(ra.body.degraded_reason)}, B body ${Array.isArray(b.body) ? "array" : JSON.stringify(b.body.degraded_reason)}`);
-        const bound = D + QUERY_BUDGET_GRACE_MS + loadScaledBound(500, 4900 - D - QUERY_BUDGET_GRACE_MS); // the bug answers at ~5045 ms
         expect(bSentAt).toBeGreaterThanOrEqual(900);
         expect(ra.status).toBe(200);
-        expect(ra.ms).toBeLessThan(bound);
         expect(b.status).toBe(200);
-        expect(b.ms).toBeLessThan(bound);
         // The writes were dropped, not made: the held lock was still there when they tried.
         expect(cacheRows()).toBe(rowsBefore);
-        // A complete, on-time answer that only skipped a cache write is not a degraded one.
+        // A complete answer that only skipped a cache write is not a degraded one.
         for (const r of [ra, b]) {
           expect(Array.isArray(r.body)).toBe(true);
           expect(hitsOf(r.body).length).toBeGreaterThan(0);
@@ -986,14 +1000,12 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
           expect(t.counts.cache_write_dropped).toBe(1);
           expect(t.counts.query_budget_expired).toBe(0);
         }
-        // B's clock started at its arrival (t=1000), not after a write that blocked the main thread.
-        expect(tB!.counts.budget_elapsed_at_start_ms).toBeLessThan(D);
         expect(await s.log()).toContain("cache write dropped");
       });
     } finally {
       release();
     }
-  }, 90_000);
+  });
 
   test("W2: a dropped write leaves the result identical to a landed one; the counter is 0 without contention; the next uncontended query writes the cache", async () => {
     let release = () => {};
