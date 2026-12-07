@@ -1,4 +1,4 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, setDefaultTimeout } from "bun:test";
 
 /**
  * VSEARCH-TRUST-HARDENING (d) + (f) regressions:
@@ -35,6 +35,9 @@ import { buildDocEmbedTask, finalizeCanaryWithoutPreflight } from "../../src/cla
 import { buildEmbedFrontmatter } from "../../src/embed-input.ts";
 import { parseDocument } from "../../src/indexer.ts";
 import { splitDocument } from "../../src/splitter.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // ---------------------------------------------------------------------------
 // Canary battery
@@ -537,7 +540,7 @@ describe("no-work run end verification (T10-M1)", () => {
     check.close();
     try { unlinkSync(dbPath); } catch { /* gone */ }
     rmSync(root, { recursive: true, force: true });
-  }, 30_000);
+  });
 
   it("a run that writes vectors without a validated preflight exits NONZERO and sets taint", async () => {
     const store = createStore(":memory:");

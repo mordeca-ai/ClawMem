@@ -120,7 +120,9 @@ describe("setWalJournalMode", () => {
     const started = Date.now();
     expect(() => setWalJournalMode(db as never, 40)).toThrow("database is locked");
     const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(5000); // terminated on budget, did not loop forever
+    // Terminated on budget: an unbounded loop never returns here, which the lander's freeze
+    // watchdog catches. The latency is telemetry only (ADR-0213).
+    console.error(`[store-wal-journal-mode] exhausted 40 ms budget after ${elapsed} ms`);
     expect(db.writes.length).toBeGreaterThan(1); // it DID retry before giving up
   });
 

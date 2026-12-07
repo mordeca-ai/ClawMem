@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * Route-level MCP regressions (T8-M7 / design (b) route contracts + the incident rows):
@@ -25,6 +25,9 @@ import { hashContent } from "../../src/indexer.ts";
 import { applyCompositeScoring } from "../../src/memory.ts";
 import { enrichResults } from "../../src/search-utils.ts";
 import { rankRawPrimary } from "../../src/scoring-regime.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
 const TEST_ROOT = mkdtempSync(join(tmpdir(), "clawmem-mcp-routes-"));
@@ -325,7 +328,7 @@ describe("degraded-marker propagation at the handler level (T9-M5)", () => {
     expect(res.structuredContent?.degradedReason).toBe("excluded-dominant");
     const note = (res.content ?? []).map(cnt => cnt.text ?? "").join("\n");
     expect(note).toContain("includeInternal");
-  }, 30_000);
+  });
 });
 
 describe("raw-primary regime at the handler level (v0.22.0)", () => {

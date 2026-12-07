@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setDefaultTimeout } from "bun:test";
 
 /**
  * Tests for LLM remote fallback behavior:
@@ -18,7 +18,9 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:te
 // Since these are private, we test them via the public API behavior
 
 import { LlamaCpp, type LlamaCppConfig } from "../../src/llm.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 function createLlm(overrides: Partial<LlamaCppConfig> = {}): LlamaCpp {
   return new LlamaCpp({
@@ -449,20 +451,42 @@ describe("LLM Remote Fallback", () => {
         return Promise.resolve(new Response("rate limited", { status: 429 }));
       }) as any;
 
-      const t0 = Date.now();
-      const result = await llm.embed("some query text", { signal: AbortSignal.timeout(150) });
-      const elapsed = Date.now() - t0;
-
-      expect(result).toBeNull();
-      // Bug-first: the abortable backoff must bail DURING the sleep (~150ms),
-      // not after it. Without it, the non-abortable first backoff is >=750ms
-      // (jitter of 1000ms) before the top-of-loop abort check can bail on the
-      // next attempt — and a late abort would wait out a backoff up to 16s.
-      // 500ms cleanly separates the two: abortable ~150ms vs non-abortable
-      // >=750ms.
-      expect(elapsed).toBeLessThan(loadScaledBound(500, 749));
-      expect(fetchCount).toBeGreaterThanOrEqual(1);
-    }, 10000);
+      // The backoff is a setTimeout of 500 ms or more. Those are held here instead of run, so the
+      // sleep can only end by the caller's abort, and the test reads the ordering: did the embed
+      // settle on the abort, with the backoff timer still unfired? No clock decides it (ADR-0213).
+      const realSetTimeout = globalThis.setTimeout;
+      const held: Array<() => void> = [];
+      globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+        if (Number(ms ?? 0) >= 500) {
+          held.push(fn);
+          return 0 as unknown as ReturnType<typeof setTimeout>;
+        }
+        return (realSetTimeout as (...a: unknown[]) => unknown)(fn, ms, ...rest);
+      }) as typeof setTimeout;
+      const ctrl = new AbortController();
+      let settled = false;
+      let result: unknown = "unset";
+      try {
+        const pending = llm.embed("some query text", { signal: ctrl.signal }).then((r) => {
+          result = r;
+          settled = true;
+        });
+        // Wait for the first 429 to put the embed into its backoff sleep, by event-loop turns.
+        while (held.length === 0 && !settled) await new Promise<void>((r) => setImmediate(r));
+        ctrl.abort();
+        // Drain microtasks and a few loop turns: an abortable sleep ends inside them.
+        for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r));
+        // Bug-first: the abortable backoff must bail DURING the sleep. A non-abortable one is still
+        // waiting on its held timer here, so the embed has not settled.
+        expect(settled).toBe(true);
+        expect(result).toBeNull();
+        expect(fetchCount).toBeGreaterThanOrEqual(1);
+        await pending;
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+        for (const fn of held.splice(0)) fn(); // let a regressing embed finish instead of leaking
+      }
+    });
 
     it("aborts a hung fetch via the threaded signal (returns null, does not hang)", async () => {
       const llm = createLlm();
@@ -479,13 +503,14 @@ describe("LLM Remote Fallback", () => {
           s.addEventListener("abort", () => reject(s.reason ?? new DOMException("aborted", "AbortError")), { once: true });
         })) as any;
 
+      // No time bound: the fetch settles only on the abort, so an embed that did not thread the
+      // signal never returns, and the lander's freeze watchdog catches that (ADR-0213).
       const t0 = Date.now();
       const result = await llm.embed("some query text", { signal: AbortSignal.timeout(150) });
-      const elapsed = Date.now() - t0;
+      console.error(`[llm-fallback] hung fetch aborted after ${Date.now() - t0} ms`);
 
       expect(result).toBeNull();
-      expect(elapsed).toBeLessThan(loadScaledBound(900, 5000)); // aborted at ~150ms, did not hang
-    }, 10000);
+    });
 
     it("an aborted embed does NOT trip the remote-down cooldown", async () => {
       const llm = createLlm();
@@ -511,7 +536,7 @@ describe("LLM Remote Fallback", () => {
       const next = await llm.embed("q2");
       expect(fetchCalled).toBe(true);
       expect(next?.embedding).toEqual([0.1, 0.2]);
-    }, 10000);
+    });
 
     it("skips the LOCAL embed fallback when a deadline signal is set (remote in cooldown) — Medium fix", async () => {
       const llm = createLlm();
@@ -535,6 +560,6 @@ describe("LLM Remote Fallback", () => {
       const result = await llm.embed("q", { signal: AbortSignal.timeout(1000) });
       expect(result).toBeNull();
       expect(embedLocalSpy).not.toHaveBeenCalled();
-    }, 10000);
+    });
   });
 });

@@ -1,10 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, expandQueryCacheKey } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.96 — the MCP `query` tool runs its vector legs (original + each
@@ -151,7 +154,7 @@ describe("MCP query tool — vector legs run in parallel workers", () => {
       server.stop();
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 
   it("PARALLEL=2 bounds concurrent embeds to 2", async () => {
     const dir = mkdtempSync(join(tmpdir(), "clawmem-mcp-vec-legs-"));
@@ -165,5 +168,5 @@ describe("MCP query tool — vector legs run in parallel workers", () => {
       server.stop();
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 });

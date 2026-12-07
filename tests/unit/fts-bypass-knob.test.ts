@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * S49.3 H2 — CLAWMEM_DISABLE_FTS_BYPASS escape hatch, all three predeclared tests:
@@ -23,6 +23,9 @@ import { createStore, expandQueryCacheKey, type Store } from "../../src/store.ts
 import { hasStrongFtsSignal, ftsBypassEnabled } from "../../src/search-utils.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
 import { hashContent } from "../../src/indexer.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
 const TEST_ROOT = mkdtempSync(join(tmpdir(), "clawmem-fts-bypass-"));
@@ -184,5 +187,5 @@ describe("CLI query — knob wiring at the clawmem.ts call site (subprocess)", (
     } finally {
       stub.stop(true);
     }
-  }, 60_000);
+  });
 });

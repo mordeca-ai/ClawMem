@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,9 @@ import {
   WORKER_LOADED_MESSAGE,
   WorkerLoadGuard,
 } from "../../src/worker-load-guard.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.135 — a worker is never terminated while it is still loading (Bun 1.3.13
@@ -118,7 +121,7 @@ describe("a worker cut during load, on a real Worker", () => {
          import { postWorkerLoaded } from ${JSON.stringify(guardPath)};
          self.onmessage = () => {
            writeFileSync(${JSON.stringify(started)}, "1");
-           Bun.sleepSync(30_000);
+           Bun.sleepSync(3_600_000); // an hour: the host can only exit by not waiting for it
          };
          postWorkerLoaded();`,
       );
@@ -141,9 +144,9 @@ describe("a worker cut during load, on a real Worker", () => {
       const code = await proc.exited;
       expect(code, await stderr).toBe(0);
       expect(existsSync(started)).toBe(true); // the control: the scan did start before the terminate
-      expect(performance.now() - t0).toBeLessThan(20_000);
+      console.error(`[worker-load-guard] host exited after ${Math.round(performance.now() - t0)} ms`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 });

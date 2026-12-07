@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * §51.1 authored_at — authorship time vs filing time (design v6, codex-cleared).
@@ -42,6 +42,9 @@ import { buildDynamicProfile, buildStaticProfile, isProfileStale } from "../../s
 import { generateDirectoryBlock, getDecisionsForDirectory } from "../../src/directory-context.ts";
 import { createEvalSession } from "../../src/eval/replay.ts";
 import type { DocumentRow } from "../../src/store.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
 const TEST_ROOT = mkdtempSync(join(tmpdir(), "clawmem-authored-at-"));
@@ -760,5 +763,5 @@ describe("query tool: temporal-proximity on effective time + authored_at metadat
     } finally {
       await session.close();
     }
-  }, 30000);
+  });
 });

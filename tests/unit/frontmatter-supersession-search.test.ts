@@ -10,11 +10,14 @@
  * frontmatter_map, `clawmem embed` writes vectors, and the three search verbs
  * read them. Nothing is stubbed between the index write and the search read.
  */
-import { describe, it, expect, afterAll } from "bun:test";
+import { describe, it, expect, afterAll, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeEmbedServer, type FakeEmbedServer } from "../helpers/fake-embed-server.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const CLI = new URL("../../src/clawmem.ts", import.meta.url).pathname;
 const DIM = 512;
@@ -146,5 +149,5 @@ describe("vn4rz.84: a frontmatter tombstone leaves search, vsearch and query; re
         oldFound: true,
       });
     }
-  }, 240_000);
+  });
 });

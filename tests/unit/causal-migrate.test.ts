@@ -3,7 +3,7 @@
  * (keep-weight / retire-edge), and fail-closed restore, per the rev-7 design's
  * verification plan (.codex-review/s342-causal-writer-design-2026-08-04.md §3).
  */
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -19,6 +19,9 @@ import {
   CAUSAL_FINGERPRINT_VERSION,
 } from "../../src/causal-writer.ts";
 import { createHash, randomUUID } from "node:crypto";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 let store: Store;
 let dir: string;
@@ -429,7 +432,7 @@ describe("restoreRetiredEdge", () => {
     // Fail-closed: occupier and archive both intact.
     expect((activeEdge(a, b) as any).weight).toBe(0.99);
     expect(archivedEdge(a, b)).toBeDefined();
-  }, 30_000);
+  });
 
   test("CLI boundary: a vault locked for the ENTIRE operation strands no in_progress row", () => {
     // The contender holds the write lock across the whole subprocess run — the
@@ -454,7 +457,7 @@ describe("restoreRetiredEdge", () => {
       `SELECT COUNT(*) n FROM causal_runs WHERE outcome = 'in_progress'`,
     ).get() as { n: number };
     expect(stranded.n).toBe(0);
-  }, 30_000);
+  });
 
   test("pessimistic terminal: a failed finalization leaves the row cli_error — never in_progress, never fabricated success", () => {
     const { finalizeCliCausalRun } = require("../../src/causal-writer.ts");
@@ -530,7 +533,7 @@ describe("restoreRetiredEdge", () => {
       expect(row.finished_at).toBeNull();
     }
     store.db.exec(`DROP TRIGGER cw_reject_cli_ok`);
-  }, 30_000);
+  });
 
   test("the archive survives audit retention (retired_causal_edges is non-pruned)", () => {
     const [a, b] = laneDocs();

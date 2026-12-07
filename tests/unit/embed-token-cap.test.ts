@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 
 import { LlamaCpp, resolveEmbedModelTokenCeiling } from "../../src/llm.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * Tests for 5r0rd (follow-up to the lth retro — primary-fragment embed
@@ -158,8 +161,7 @@ describe("token-aware truncateForEmbed via embed() (5r0rd AC1)", () => {
       } finally {
         echo.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -178,8 +180,7 @@ describe("token-aware truncateForEmbed via embed() (5r0rd AC1)", () => {
       } finally {
         echo.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -205,8 +206,7 @@ describe("token-aware truncateForEmbed via embed() (5r0rd AC1)", () => {
       } finally {
         echo.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -231,8 +231,7 @@ describe("token-aware truncateForEmbed via embed() (5r0rd AC1)", () => {
       } finally {
         echo.stop();
       }
-    },
-    10_000
+    }
   );
 
   it(
@@ -252,7 +251,6 @@ describe("token-aware truncateForEmbed via embed() (5r0rd AC1)", () => {
       } finally {
         echo.stop();
       }
-    },
-    10_000
+    }
   );
 });

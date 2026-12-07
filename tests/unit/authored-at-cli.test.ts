@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * §51.1 D10 — mine identity + backfill CLI lane (subprocess, real pipeline).
@@ -19,6 +19,9 @@ import { createHash } from "crypto";
 import { Database } from "bun:sqlite";
 import { createStore } from "../../src/store.ts";
 import { enrichResults } from "../../src/search-utils.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const REPO_ROOT = new URL("../..", import.meta.url).pathname;
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
@@ -115,7 +118,7 @@ describe("mine identity + authored_at capture (D10/D3/D4 e2e)", () => {
     expect(byPath.get("solo_0001.md")!.authored_at).toBe("2025-05-02T08:05:00.000Z");
     expect(byPath.get(`${nestedBase}_0000.md`)!.authored_at).toBe("2025-03-01T10:05:00.000Z");
     expect(byPath.get("nodate_0000.md")!.authored_at).toBeNull();
-  }, 90000);
+  });
 
   it("suffix persistence is SOURCE-level: partner removed + transcript grown → the new chunk is still suffixed", () => {
     unlinkSync(join(SRC, "a_b.jsonl"));
@@ -131,7 +134,7 @@ describe("mine identity + authored_at capture (D10/D3/D4 e2e)", () => {
     expect(paths).toContain(`${nestedBase}_0000.md`);
     expect(paths).toContain(`${nestedBase}_0001.md`);       // grown chunk matches its siblings
     expect(paths.some(p => /^a_b_\d{4}\.md$/.test(p))).toBe(false); // never flips back to legacy
-  }, 90000);
+  });
 
   it("staging→index→search→hydration: a MINED doc's authoredAt reaches enriched results", () => {
     Bun.env.INDEX_PATH = TEST_DB;
@@ -145,7 +148,7 @@ describe("mine identity + authored_at capture (D10/D3/D4 e2e)", () => {
     } finally {
       s.close();
     }
-  }, 30000);
+  });
 });
 
 describe("backfill-dates lane (D10)", () => {
@@ -191,7 +194,7 @@ describe("backfill-dates lane (D10)", () => {
     const again = runMine("--backfill-dates", "--apply");
     expect(again.exitCode).toBe(0);
     expect(again.stdout.toString()).toMatch(/0(\x1b\[\d*m)? to update/);
-  }, 90000);
+  });
 
   it("body-hash mismatch is skipped, never guessed", () => {
     // Drift the source content (timestamps intact) so the re-derived chunk body
@@ -211,7 +214,7 @@ describe("backfill-dates lane (D10)", () => {
     expect(rows.get("solo_0000.md")!.authored_at).toBeNull();                      // mismatched chunk skipped
     expect(rows.get("solo_0001.md")!.authored_at).toBe("2025-05-02T08:05:00.000Z"); // intact chunk backfilled
     expect(res.stdout.toString()).toMatch(/1(\x1b\[\d*m)? body-mismatch skipped/);
-  }, 90000);
+  });
 
   it("clawmem reflect counts and dates decisions by effectiveAt (historical-authored excluded)", () => {
     // Seed decision + antipattern rows directly (the mined collection is
@@ -236,7 +239,7 @@ describe("backfill-dates lane (D10)", () => {
     const out = res.stdout.toString();
     expect(out).toContain("1 decisions");                       // historic-dec excluded by effectiveAt
     expect(out).toContain(`(${recentAuthored.slice(0, 10)})`);  // antipattern dated by effectiveAt
-  }, 90000);
+  });
 
   it("--backfill-dates is exclusive: combining with --embed / --synthesize / --dry-run is a usage error", () => {
     for (const bad of [["--embed"], ["--synthesize"], ["--dry-run"]]) {
@@ -247,5 +250,5 @@ describe("backfill-dates lane (D10)", () => {
     const applyAlone = runMine("--apply");
     expect(applyAlone.exitCode).not.toBe(0);
     expect(applyAlone.stderr.toString()).toContain("--apply only applies to --backfill-dates");
-  }, 90000);
+  });
 });

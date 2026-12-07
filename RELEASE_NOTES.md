@@ -4,6 +4,22 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.93 — clawmem tests: product budget/deadline races decide the asserted stage under load (query-budget B2/B8, pg-search-reranked skipped-budget candidateCount)
+
+Budget-race tests decide their stage functionally, not by host speed (ADR-0213). A test-only seam, CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE (a no-op unless set), starts the query-budget clock when the named stage starts, so query-budget B2/B8 no longer race the host's CPU to reach rerank. pg-search-reranked skipped-budget asserts the status and candidate count the observed fusion calls for, instead of assuming both arms finish under a sub-floor deadline. No production behaviour change.
+
+---
+
+## v0.36.92 — clawmem suite: remaining wall-clock pass/fail bounds outside r4qjk.788's listed sites (loadScaledBound users, query-budget A/L/G, vec-deadline CLI bounds, explicit per-test timeouts)
+
+Tests no longer pass or fail on wall-clock bounds (ADR-0213), completing r4qjk.788:
+- every loadScaledBound caller asserts an outcome or ordering; the helper and its test are deleted;
+- query-budget A/L/G and every r.ms bound, vec-deadline CLI 60s/45s bounds, and the elapsed bounds in embed-remote-timeout, expansion-anchor, worker-load-guard, store-wal, fts-legs, pg-search-fts/vec/reranked and query-fts-vec-overlap are recorded as telemetry, not asserted;
+- numeric per-test timeouts are removed (setDefaultTimeout(0)); the lander's freeze watchdog is the liveness bound.
+No src change.
+
+---
+
 ## v0.36.91 — clawmem tests assert progress or an outcome, not a wall-clock bound (ADR-0213)
 
 The full test suite no longer fails on wall-clock bounds when the host is under load. At fleet load (50-110 on 16 CPUs) fixed time limits in tests failed independently of the change being landed and refused unrelated lands. Each listed site now asserts progress or an outcome; any latency it used to bound is recorded as telemetry, never as pass/fail. No timeout was widened.

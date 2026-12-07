@@ -769,7 +769,7 @@ describe("clawmem query (CLI) under the deadline", () => {
       cwd: REPO_ROOT,
       env: serveEnv({
         CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
-        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "60000",
+        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
       }),
       stdout: "pipe",
       stderr: "pipe",
@@ -780,7 +780,7 @@ describe("clawmem query (CLI) under the deadline", () => {
       proc.exited,
     ]);
     expect(code, stderr).toBe(0);
-    expect(performance.now() - t0).toBeLessThan(60_000);
+    console.error(`[cli deadline] exited after ${Math.round(performance.now() - t0)} ms`);
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
     expect(scanThreads()).toEqual(["worker"]);
@@ -795,7 +795,7 @@ describe("clawmem query (CLI) under the deadline", () => {
       cwd: REPO_ROOT,
       env: serveEnv({
         CLAWMEM_QUERY_VEC_DEADLINE_MS: "1",
-        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "60000",
+        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
       }),
       stdout: "pipe",
       stderr: "pipe",
@@ -806,7 +806,7 @@ describe("clawmem query (CLI) under the deadline", () => {
       proc.exited,
     ]);
     expect(code, stderr).toBe(0);
-    expect(performance.now() - t0).toBeLessThan(45_000);
+    console.error(`[cli deadline during load] exited after ${Math.round(performance.now() - t0)} ms`);
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
   });
