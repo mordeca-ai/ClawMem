@@ -519,10 +519,7 @@ export function applyCompositeScoring(
     // whole-doc length buries large reference docs (movelists, frame-data tables)
     // behind short hub docs even when the fragment match is far stronger. Cap the
     // effective length at the fragment bound in that case (fork 9554def).
-    const isFragmentVecHit = r.source === "vec" && !!r.fragmentType && r.fragmentType !== "full";
-    const effectiveLength = isFragmentVecHit
-      ? Math.min(r.bodyLength || 500, MAX_FRAGMENT_CHARS)
-      : (r.bodyLength || 500);
+    const effectiveLength = r.source === "vec" ? 500 : (r.bodyLength || 500);
     // The two branches are computed explicitly so explain can record the factor max()
     // ACTUALLY selected — for a negative pre-length score (unconstrained stored
     // confidence can drive the blend negative) the selection flips relative to the
