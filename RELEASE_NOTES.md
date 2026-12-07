@@ -4,6 +4,16 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.97 — vec-deadline abandoned-scan tests reach the shed from an observed loaded worker
+
+The vec-deadline tests that need abandoned scans no longer hang when the host is starved for CPU. "Abandoned scans are bounded" kept posting a blocking query until one was shed. A shed needs two workers terminated while blocked inside a scan. Under a 15% CPU quota, worker boot plus embed outlasted the 1500 ms deadline, so every leg was terminated before it reached the scan, nothing stayed abandoned and the loop never ended. The tests now wait for a loaded worker before each post, and a test-only seam blocks the worker natively at leg entry, before the embed. They serve with a one-slot leg pool, where at most the cap's number of legs can be taken. The seam does nothing unless a CLAWMEM_VEC_LEG_TEST_* variable is set. No deadline or timeout changed.
+
+- tests/unit/vec-deadline.test.ts passes 5 of 5 under CPUQuota=15%, 26 pass each run. Before this change, the abandoned-cap test hung for 6+ minutes alone under the same quota.
+- With the shed check disabled, the test hangs until the outer timeout ends it.
+- The neighbouring tests/unit/vec-*.test.ts files pass: 117 pass, 0 fail.
+
+---
+
 ## v0.36.96 — vector hits take no whole-body length penalty
 
 A long document no longer loses its best vector match to its own length. `applyCompositeScoring` applied the whole-body length penalty when the winning vector fragment was the `full` whole-document embedding. That penalty models keyword density and has no meaning for a cosine hit. On the measured case, the one-line lead of a 5095-char memory file had the highest search score of every scoped candidate (0.781), then composited to 0.312 at rank 145 behind a short hub with search 0.352. Vector hits now take no length factor at all. FTS hits keep the whole-body penalty unchanged.

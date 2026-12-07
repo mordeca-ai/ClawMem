@@ -274,6 +274,7 @@ const REPO_ROOT = new URL("../..", import.meta.url).pathname;
 const ROOT = mkdtempSync(join(tmpdir(), "clawmem-vec-deadline-"));
 const DB = join(ROOT, "index.sqlite");
 const SCAN_LOG = join(ROOT, "scan.log");
+const LEG_LOG = join(ROOT, "leg.log");
 const DIM = 512;
 const MODEL = "fake-embed-a";
 const BLOCKED = "zzblock"; // A query containing this word blocks in the seam.
@@ -393,6 +394,7 @@ function serveEnv(extra: Record<string, string>): Record<string, string> {
     CLAWMEM_DISABLE_FTS_BYPASS: "true",
     CLAWMEM_QUERY_TIMING: "1",
     CLAWMEM_VEC_SCAN_TEST_LOG: SCAN_LOG,
+    CLAWMEM_VEC_LEG_TEST_LOG: LEG_LOG,
     CLAWMEM_VEC_SCAN_TEST_BLOCK_MATCH: BLOCKED,
     ...extra,
   };
@@ -406,12 +408,41 @@ const scanThreads = (): string[] => {
   }
 };
 
+/** Worker events from the leg seam (src/vec-scan-test-seam.ts): `warm` and `entry` lines. */
+const legEvents = (event: "warm" | "entry"): number => {
+  try {
+    return readFileSync(LEG_LOG, "utf8")
+      .split("\n")
+      .filter((l) => l === event).length;
+  } catch {
+    return 0;
+  }
+};
+
 type Timing = { counts: Record<string, number> };
 type Hit = { file: string; searchScore: number };
 type QueryBody = Hit[] | { degraded: boolean; degraded_reason: string; hits: Hit[] };
 
+/**
+ * A one-worker leg pool (master-harness-r4qjk.841). The serve's deadline pool has
+ * CLAWMEM_QUERY_VEC_PARALLEL workers (default 4), and the deadline path runs every leg on a worker
+ * for 1 as well, so this is still the path under test. The abandoned-scan count
+ * (VecDeadlineLegs.retirePool) leaves out a worker still loading at the cut, and a leg queued on
+ * one can start in the gap before its held terminate lands: with four slots a query's own warm
+ * workers are such slots, and under CPU starvation their legs log `entry`, block and are never
+ * counted, so "entries <= cap" and "one warm line per expiry" are not product guarantees there.
+ * With one slot a leg can only be dispatched to the worker whose load was already observed, so every
+ * leg that enters is counted and every `warm` line is the one worker the next post will land on.
+ */
+const ONE_SLOT = { CLAWMEM_QUERY_VEC_PARALLEL: "1" };
+
 type Serve = {
   post: (query: string, collection?: string) => Promise<{ status: number; body: any; ms: number }>;
+  /** `post`, once a loaded worker is waiting for it (see postWarm in withServe). */
+  postWarm: (
+    query: string,
+    collection?: string,
+  ) => Promise<{ status: number; body: any; ms: number }>;
   timings: () => Promise<Timing[]>;
 };
 
@@ -424,7 +455,7 @@ type Serve = {
  */
 async function expireAtScan(s: Serve, query: string, collection?: string) {
   for (;;) {
-    const res = await s.post(query, collection);
+    const res = await s.postWarm(query, collection);
     expect(res.status).toBe(200);
     expect(res.body.degraded).toBe(true);
     if (scanThreads().length > 0) return res;
@@ -436,6 +467,7 @@ async function withServe(
   fn: (s: Serve) => Promise<void>,
 ): Promise<void> {
   writeFileSync(SCAN_LOG, "");
+  writeFileSync(LEG_LOG, "");
   const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
   const port = probe.port as number;
   probe.stop(true);
@@ -449,7 +481,9 @@ async function withServe(
     // Wait for /health, or for the serve to exit without it (a crash, with its stderr in the
     // message). No deadline: a serve that is merely slow to start under load is still starting.
     let exitedEarly = false;
-    void proc.exited.then(() => { exitedEarly = true; });
+    void proc.exited.then(() => {
+      exitedEarly = true;
+    });
     for (;;) {
       try {
         if ((await fetch(`${base}/health`)).ok) break;
@@ -460,16 +494,33 @@ async function withServe(
       await sleep(100);
     }
     let finished: string | undefined;
+    const post: Serve["post"] = async (query, collection) => {
+      const t0 = performance.now();
+      const res = await fetch(`${base}/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, limit: 5, ...(collection ? { collection } : {}) }),
+      });
+      const body = await res.json();
+      return { status: res.status, body, ms: performance.now() - t0 };
+    };
+    // Each expiry retires the pool and warms the next worker (VecDeadlineLegs.keepWarm), so the
+    // Nth warmed post waits for warm event N + 1 from the worker's own seam line. A worker booted
+    // by the post itself is still loading at the deadline under CPU starvation, and a worker
+    // that has not loaded counts as nothing abandoned and starts no scan (master-harness-r4qjk.841).
+    // Observed, not slept for: no timeout and no attempt count, the wait ends on the warm line.
+    // That is only exact with one slot (ONE_SLOT): a wider pool warms more workers per query, whose
+    // lines would open the gate before the worker the leg lands on has loaded.
+    let warmed = 0;
     await fn({
-      post: async (query, collection) => {
-        const t0 = performance.now();
-        const res = await fetch(`${base}/query`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, limit: 5, ...(collection ? { collection } : {}) }),
-        });
-        const body = await res.json();
-        return { status: res.status, body, ms: performance.now() - t0 };
+      post,
+      postWarm: async (query, collection) => {
+        if (extra.CLAWMEM_QUERY_VEC_PARALLEL !== "1") {
+          throw new Error("postWarm counts one warm line per expiry: serve with ONE_SLOT");
+        }
+        const need = ++warmed;
+        while (legEvents("warm") < need) await sleep(50);
+        return post(query, collection);
       },
       timings: async () => {
         proc.kill(9);
@@ -550,7 +601,9 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         // deadline" is read off the outcome. The scan is blocked for 6 s, and the reply is the
         // serve's own `vec_deadline_expired` degraded answer with the FTS hits and no vector leg
         // (counts below); with the deadline off (the positive control) it is a plain array.
-        console.error(`[A1] answered in ${Math.round(ms)} ms (deadline ${A1_DEADLINE_MS} ms, scan blocked ${A1_BLOCK_MS} ms)`);
+        console.error(
+          `[A1] answered in ${Math.round(ms)} ms (deadline ${A1_DEADLINE_MS} ms, scan blocked ${A1_BLOCK_MS} ms)`,
+        );
         expect(status).toBe(200);
         expect(body.degraded).toBe(true);
         expect(body.degraded_reason).toBe("vec_deadline_expired");
@@ -612,6 +665,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
   describe("A3: expiry never reruns the scan on the main thread", () => {
     // Long enough that the leg has embedded and reached the seam, far short of the block.
     const deadline = {
+      ...ONE_SLOT,
       CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500",
       CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "10000",
     };
@@ -660,7 +714,11 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
   test("A4: the next request after an expiry succeeds, with vector legs, on a working pool", async () => {
     await withServe(
-      { CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "30000" },
+      {
+        ...ONE_SLOT,
+        CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
+        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "30000",
+      },
       async (s) => {
         // Expire a query whose leg really reached the scan (a leg still embedding at the deadline
         // dies there and logs nothing, so one expiry does not prove a scan started).
@@ -686,27 +744,38 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
   test("abandoned scans are bounded: past the cap a query sheds without starting a scan", async () => {
     await withServe(
-      { CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "120000" },
+      {
+        ...ONE_SLOT,
+        CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500",
+        CLAWMEM_VEC_LEG_TEST_BLOCK_MS: "120000",
+      },
       async (s) => {
-        // Expiry retires every worker of the pool, and each one counts as abandoned until its
-        // `close`, including a leg killed while still embedding, which never reaches the scan.
-        // That close is asynchronous: under load it can land after the next request, which then
-        // sheds with fewer than VEC_DEADLINE_MAX_ABANDONED scans logged (master-harness-vn4rz.157).
-        // So assert the bound, not an exact count: every scan that started is still blocked and
-        // still counted, so past the cap no request starts another and the total never exceeds it.
-        // Nor is the number of expiries needed to reach the cap fixed: a leg that dies embedding
-        // adds nothing, and under load most can. Post until a shed. There is no deadline, and with
-        // shedding broken the loop never ends: a hang the outer runner's liveness check names.
+        // The block is at leg entry, before the embed, and each post waits for a loaded worker
+        // (master-harness-r4qjk.841). A leg then becomes an abandoned scan by being taken by a
+        // worker, not by out-running the deadline through worker boot and embed: under CPU
+        // starvation those outlast it, every leg died before the scan seam, nothing stayed
+        // abandoned, the cap was never reached and the loop below never ended.
+        // Expiry retires the pool, and a worker that was inside the block counts as abandoned until
+        // its `close` (a block never ends here). The pool has one slot (ONE_SLOT), so a leg can only
+        // be dispatched to the worker whose load was already observed: every leg that enters the
+        // block is counted, and there is one per expiry. A wider pool does not guarantee that:
+        // a slot still loading at the cut is not counted (VecDeadlineLegs.retirePool, closeTracked),
+        // yet a leg queued on it still enters the block, so entries can exceed the cap there.
+        // Assert the bound, not an exact count: the entry line can lag a counted leg, never lead it,
+        // so past the cap no request starts another and the total never exceeds it.
+        // Post until a shed. There is no deadline, and with shedding broken the loop never ends:
+        // a hang the outer runner's liveness check names.
         let shed: Awaited<ReturnType<Serve["post"]>> | undefined;
         while (!shed) {
-          const res = await s.post(Q_BLOCK);
+          const res = await s.postWarm(Q_BLOCK);
           if (res.body.degraded_reason === "vec_deadline_shed") shed = res;
           else expect(res.body.degraded_reason).toBe("vec_deadline_expired");
         }
         expect(shed).toBeDefined();
         expect(shed!.status).toBe(200);
         expect(shed!.body.hits.map((h: Hit) => h.file)).toContain("alpha/ferry.md");
-        expect(scanThreads().length).toBeLessThanOrEqual(VEC_DEADLINE_MAX_ABANDONED);
+        expect(legEvents("entry")).toBeLessThanOrEqual(VEC_DEADLINE_MAX_ABANDONED);
+        expect(scanThreads()).toEqual([]); // the shed started no scan, and the blocked legs never reached one
         const timings = await s.timings();
         expect(timings.at(-1)!.counts.vec_deadline_shed).toBe(1);
       },
@@ -717,14 +786,15 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
     const blockMs = 4000;
     await withServe(
       {
+        ...ONE_SLOT,
         CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500",
-        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: String(blockMs),
+        CLAWMEM_VEC_LEG_TEST_BLOCK_MS: String(blockMs),
       },
       async (s) => {
-        // Count scans that really started, not posts: under load a leg can die while still
-        // embedding and leave nothing to wait for (master-harness-vn4rz.157).
-        while (scanThreads().length < VEC_DEADLINE_MAX_ABANDONED) await s.post(Q_BLOCK);
-        // Then wait on the outcome, not a guess at how long the scans and their `close` take:
+        // Count legs that really entered the block, not posts, and post each on a loaded worker
+        // (master-harness-r4qjk.841): under load a leg posted to a booting worker dies unseen.
+        while (legEvents("entry") < VEC_DEADLINE_MAX_ABANDONED) await s.postWarm(Q_BLOCK);
+        // Then wait on the outcome, not a guess at how long the blocks and their `close` take:
         // once they end the count drops and a query gets to try. If an ended scan kept counting,
         // every query would shed until the stale cutoff, and the loop would not end.
         // Whether that query itself beats the deadline does not matter here.
@@ -734,7 +804,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
           back = await s.post(Q_OK);
         }
         expect(back.status).toBe(200);
-        expect(scanThreads().length).toBeGreaterThan(VEC_DEADLINE_MAX_ABANDONED - 1);
+        expect(legEvents("entry")).toBeGreaterThan(VEC_DEADLINE_MAX_ABANDONED - 1);
       },
     );
   });
@@ -763,27 +833,40 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
 describe("clawmem query (CLI) under the deadline", () => {
   it("prints the usual array, notes the drop on stderr, and exits without waiting for the scan", async () => {
-    writeFileSync(SCAN_LOG, "");
-    const t0 = performance.now();
-    const proc = Bun.spawn([process.execPath, "src/clawmem.ts", "query", Q_BLOCK, "--json"], {
-      cwd: REPO_ROOT,
-      env: serveEnv({
-        CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
-        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
-      }),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    expect(code, stderr).toBe(0);
-    console.error(`[cli deadline] exited after ${Math.round(performance.now() - t0)} ms`);
-    expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
-    expect(stderr).toContain("vec_deadline_expired");
-    expect(scanThreads()).toEqual(["worker"]);
+    // The worker must be blocked natively when the deadline cuts, or "exits without waiting" proves
+    // nothing. Whether a one-shot CLI gets a worker that far inside its deadline is the host's
+    // business: under CPU starvation worker boot outlasts 5 s and the cut lands during load, with
+    // nothing blocked. So run the CLI until a run's own leg-entry line shows the worker was blocked
+    // at the cut (master-harness-r4qjk.841). Every run, observed or not, must still print the array
+    // and exit 0; there is no attempt count, and a CLI that waited for the block would hang here.
+    for (;;) {
+      writeFileSync(SCAN_LOG, "");
+      writeFileSync(LEG_LOG, "");
+      const t0 = performance.now();
+      const proc = Bun.spawn([process.execPath, "src/clawmem.ts", "query", Q_BLOCK, "--json"], {
+        cwd: REPO_ROOT,
+        env: serveEnv({
+          ...ONE_SLOT, // one worker boots inside the 5 s, not four sharing the starved CPU
+          CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
+          CLAWMEM_VEC_LEG_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
+        }),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code, stderr).toBe(0);
+      console.error(`[cli deadline] exited after ${Math.round(performance.now() - t0)} ms`);
+      expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
+      expect(stderr).toContain("vec_deadline_expired");
+      if (legEvents("entry") > 0) {
+        expect(scanThreads()).toEqual([]); // blocked before the embed, so no scan ran
+        return;
+      }
+    }
   });
 
   // vn4rz.135: a cut during worker load holds the terminate until the load ends, and the leg already
@@ -806,7 +889,9 @@ describe("clawmem query (CLI) under the deadline", () => {
       proc.exited,
     ]);
     expect(code, stderr).toBe(0);
-    console.error(`[cli deadline during load] exited after ${Math.round(performance.now() - t0)} ms`);
+    console.error(
+      `[cli deadline during load] exited after ${Math.round(performance.now() - t0)} ms`,
+    );
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
   });
