@@ -12,6 +12,7 @@ import {
 import { resetVecScopeScanStats, vecScopeScanStats, type VecScopeScanStats } from "./vec-scope-scan.ts";
 
 import { postWorkerLoaded } from "./worker-load-guard.ts";
+import { vecLegTestSeam } from "./vec-scan-test-seam.ts";
 import { queryTimingEnabled } from "./query-timing.ts";
 
 declare var self: Worker;
@@ -101,6 +102,7 @@ self.onmessage = async (ev: MessageEvent) => {
     ? withVecSearchTiming((phase, ms) => { timing[phase] = (timing[phase] ?? 0) + ms; }, run)
     : run();
   try {
+    if (!warm) vecLegTestSeam("entry", query); // test-only: inert unless its env vars are set
     if (scopeId) {
       const results = await measure(() => runScopedLeg(scopeId, dbPath, model, query, limit, collections, mmapBytes, timing));
       self.postMessage({ id, ok: true, results });
@@ -110,6 +112,7 @@ self.onmessage = async (ev: MessageEvent) => {
     if (warm) {
       // Pre-warm (vn4rz.97): the worker is up and the vault is open; no search runs.
       self.postMessage({ id, ok: true, results: null });
+      vecLegTestSeam("warm", query); // test-only: inert unless its env var is set
       return;
     }
     const results = detailed
