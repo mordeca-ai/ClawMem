@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,10 @@ import { buildMcpServer } from "../../src/mcp.ts";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+
+// No per-test wall clock (ADR-0213, master-harness-r4qjk.788): these tests wait for events, and a run
+// that stops making progress is the outer runner's to name. A fixed budget here only measures load.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.101 — the MCP `query` tool starts the original query's vector leg
@@ -50,7 +54,6 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
     writeFileSync(join(dir, "config.yaml"), `collections:\n  testcol:\n    path: ${docs}\n    pattern: "**/*.md"\n`);
 
     const query = "orbital ferry schedule";
-    const LLM_DELAY_MS = 1500;
     const db = join(dir, "index.sqlite");
     const store = createStore(db);
     try {
@@ -71,10 +74,18 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
       store.db.close();
     }
 
-    // One fake endpoint for embed + LLM + rerank. The LLM answers after LLM_DELAY_MS; every
-    // embed input is stamped so the test can see whether it arrived before that answer.
-    const embedded: { text: string; at: number }[] = [];
-    const llm: { startedAt: number; answeredAt: number }[] = [];
+    // One fake endpoint for embed + LLM + rerank. Order is read off a sequence of server-side
+    // events, never off timestamps (master-harness-r4qjk.788): a wall-clock comparison missed by
+    // 41 ms at load ~108 although the CLI had done the right thing. The live LLM call is HELD until
+    // the original query's embed has arrived, so "the original embed happened while the LLM was
+    // still generating" is true by construction whenever the CLI overlaps the two, and a CLI that
+    // embeds the original only after the expansion never releases the LLM (the run stops making
+    // progress, which the outer runner's liveness check names; no deadline here).
+    const events: string[] = [];
+    const embedded: { text: string; seq: number }[] = [];
+    const llm: { startedSeq: number; answeredSeq: number }[] = [];
+    let originalEmbedArrived!: () => void;
+    const originalEmbed = new Promise<void>((resolve) => { originalEmbedArrived = resolve; });
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
@@ -84,9 +95,10 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
           return Response.json({ results: rr.documents.map((t, index) => ({ index, relevance_score: goldenRerankScore(t) })) });
         }
         if (url.pathname.endsWith("/chat/completions")) {
-          const startedAt = Date.now();
-          await sleep(LLM_DELAY_MS);
-          llm.push({ startedAt, answeredAt: Date.now() });
+          const startedSeq = events.push("llm:started") - 1;
+          await originalEmbed;
+          const answeredSeq = events.push("llm:answered") - 1;
+          llm.push({ startedSeq, answeredSeq });
           const content = [
             "lex: orbital ferry timetable",
             "vec: orbital ferry departure times",
@@ -97,7 +109,10 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
         if (url.pathname.endsWith("/v1/embeddings")) {
           const body = (await req.json()) as { input: string | string[] };
           const inputs = Array.isArray(body.input) ? body.input : [body.input];
-          for (const text of inputs) embedded.push({ text, at: Date.now() });
+          for (const text of inputs) {
+            embedded.push({ text, seq: events.push(`embed:${text}`) - 1 });
+            if (text.includes(query)) originalEmbedArrived();
+          }
           return Response.json({
             data: inputs.map((t, index) => ({ embedding: fakeEmbedVector(t, 512), index })),
             model: "fake-embed-a",
@@ -137,18 +152,18 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
     }
 
     try {
-      // Fresh vault: llm_cache is empty, so the expansion is a live (delayed) LLM call.
+      // Fresh vault: llm_cache is empty, so the expansion is a live (held) LLM call.
       const overlapped = await run({});
       expect(llm).toHaveLength(1);
-      const answeredAt = llm[0]!.answeredAt;
+      const answeredSeq = llm[0]!.answeredSeq;
       const original = embedded.filter((e) => e.text.includes(query));
       expect(original.length).toBeGreaterThan(0);
-      // The original leg's embed happened while the LLM was still generating.
-      expect(original[0]!.at).toBeLessThan(answeredAt);
+      // The original leg's embed was seen while the LLM was still generating: before it answered.
+      expect(original[0]!.seq).toBeLessThan(answeredSeq);
       // The expansion legs can only start once the expansion is known.
       const hydeLeg = embedded.filter((e) => e.text.includes("leaves the station every six hours"));
       expect(hydeLeg.length).toBeGreaterThan(0);
-      expect(hydeLeg[0]!.at).toBeGreaterThanOrEqual(answeredAt);
+      expect(hydeLeg[0]!.seq).toBeGreaterThan(answeredSeq);
 
       // Same expansion (now an llm_cache hit), sequential in-process legs: identical output.
       const sequential = await run({ CLAWMEM_QUERY_VEC_PARALLEL: "1" });
@@ -160,5 +175,5 @@ describe("MCP query — the original vector leg overlaps a live expansion (subpr
       server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 120_000);
+  });
 });

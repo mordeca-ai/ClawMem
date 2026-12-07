@@ -12,13 +12,18 @@
  * House discipline: assertions are on rows, never on the shape of the source.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createStore, getReconcilableDocumentPaths, type Store } from "../../src/store.ts";
 import { indexCollection, hashContent } from "../../src/indexer.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
+
+// No per-test wall clock (ADR-0213, master-harness-r4qjk.788): the saveMemory tests are synchronous
+// SQLite and take ~1 s each on a pinned core, but 34003 ms (the lander's then load-scaled timeout)
+// at load ~108 in vn4rz.157's merged gate. A fixed budget only measures how loaded the host is.
+setDefaultTimeout(0);
 
 // Per-run unique root (vn4rz.79): a fixed path is clobbered by overlapping runs; beforeEach/afterEach rmSync it, mkdirSync(CONTENT) recreates it.
 const ROOT = mkdtempSync(join(tmpdir(), "clawmem-origin-reconciliation-"));

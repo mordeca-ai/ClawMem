@@ -4,6 +4,33 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.91 — clawmem tests assert progress or an outcome, not a wall-clock bound (ADR-0213)
+
+The full test suite no longer fails on wall-clock bounds when the host is under load. At fleet load (50-110 on 16 CPUs) fixed time limits in tests failed independently of the change being landed and refused unrelated lands. Each listed site now asserts progress or an outcome; any latency it used to bound is recorded as telemetry, never as pass/fail. No timeout was widened.
+
+- vec-deadline A1: the "within deadline + 1000 ms" bound becomes logged telemetry plus outcome asserts. A4 waits for an observed expiry, then retries until a query answers. The serve-health cap waits for /health or for serve to exit.
+- eval-harness `runEval` end-to-end: the in-process replay MCP client (src/eval/replay.ts, the only source change) disables the SDK's 60000 ms request deadline, which surfaced as -32001 between tests.
+- cmdwatch-workers integration: fixed 8000/5000/35000/50000/90000 ms waits become event waits (the worker banner or process exit).
+- query-budget W: the load-scaled latency bound is removed. The 50 ms write-lock window is pinned deterministically in a guardedCacheWrite unit test.
+- query-expansion overlap (CLI and MCP): the `Date.now()` ordering assert becomes a server event sequence, with the LLM held until the original embed arrives.
+- origin-reconciliation and others: per-test clocks are dropped (`setDefaultTimeout(0)`). The master-harness lander now runs `bun test --timeout 0` with a progress-based freeze watchdog.
+
+Break→RED→restore→GREEN proofs exist for each rewritten test. Remaining wall-clock sites are tracked in master-harness-r4qjk.791. Mostly test-only; the one runtime change is limited to the eval replay client.
+
+---
+
+## v0.36.90 — frontmatter-only edits re-embed title/description/keywords fragments
+
+Frontmatter-only edits now re-embed. Vectors are keyed on the body hash, but a document's title, description and keywords are embedded as frontmatter fragments too, so editing only those fields used to leave the old fragment vectors live (a repaired memory description kept serving its truncated predecessor). The indexer now requeues the body hash when title, description or keywords change without a body change, and `markEmbedSynced` prunes fragment rows past the new fragment count inside the lease-fenced transaction, so a re-embed with fewer fragments leaves no stale tail. `IndexStats.requeuedFrontmatter` counts the requeues. Regression tests: tests/unit/frontmatter-reembed.test.ts.
+
+---
+
+## v0.36.89 — vec-deadline serve tests wait for a real scan instead of assuming each expiry reached one
+
+The vec-deadline serve tests no longer flake under host load. When the vector deadline expires, every worker in the pool counts as abandoned until its `close` event fires. That includes a leg killed while still embedding, which never reaches the scan and logs nothing. Four tests assumed each expiry meant one scan had started: 'abandoned scans are bounded', 'an abandoned worker stops counting when its scan really ends', and A3's scoped and live-expansion shapes. Under load they failed with too few scans logged, and the first one refused the vn4rz.154 land. They now wait on the observable condition: a new `expireAtScan()` helper posts until a scan is logged, the bounded test posts until a query sheds and asserts at most the cap's number of scans, and the stops-counting test polls until a query is not shed instead of sleeping a fixed time. No timeout was widened. Break→RED: with shedding disabled the bounded test fails, and with a close that never decrements the stops-counting test fails. Interleaved A/B over 4 pairs, load 43-80, pinned core: origin/main 1 failure, fix 0. Test-only change.
+
+---
+
 ## v0.36.88 — clawmem bin/clawmem re-defaults an unset CLAWMEM_LLM_URL to localhost:8089: recall 'expansion off' POSTs every query prompt there (404) and runs fallback expansion
 
 Add CLAWMEM_QUERY_EXPAND=off: query expansion makes no LLM call and reads no cache, and bin/clawmem leaves an unset CLAWMEM_LLM_URL unset.
