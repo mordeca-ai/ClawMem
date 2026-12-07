@@ -4,6 +4,17 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.96 — vector hits take no whole-body length penalty
+
+A long document no longer loses its best vector match to its own length. `applyCompositeScoring` applied the whole-body length penalty when the winning vector fragment was the `full` whole-document embedding. That penalty models keyword density and has no meaning for a cosine hit. On the measured case, the one-line lead of a 5095-char memory file had the highest search score of every scoped candidate (0.781), then composited to 0.312 at rank 145 behind a short hub with search 0.352. Vector hits now take no length factor at all. FTS hits keep the whole-body penalty unchanged.
+
+- Measured case: rank 145 → rank 1 (length factor 0.374 → 1.0, composite 0.312 → 0.834).
+- Eval r78 (master-harness intelligence/technical/eval/runs/r78-vn4rz156-full-fragment-length-norm.md): recall@10 and MRR@10 rise on every vector and hybrid arm, with no change on search arms. memory-topics-recall-full-v2 vsearch 0.82/0.43 → 0.90/0.56. forgetting-v1 query 0.93/0.57 → 1.00/0.88.
+- Trade-off the operator accepted (hub b9b50979, approved): on the forgetting set, long superseded files can now surface at ranks 5-9 under the current document at ranks 1-2. The r59 leak clause counts these.
+- Regression test: tests/unit/vec-full-fragment-length.test.ts (3 cases, RED 3/3 before the change, GREEN 3/3 after).
+
+---
+
 ## v0.36.95 — query-budget B4/B7 start the budget's clock at the stage they assert on
 
 Two more query-budget tests no longer fail when the host is under load. B4 and B7 measured their budget from the moment the request arrived. On a throttled host, the stages before the one each test checks used up the budget first. In B4 the vector stage never ran, so its expiry count was missing. In B7 the budget ran out before the FTS worker started. The query pipeline now also tells the budget when the FTS and vector stages start, as it already did for rerank. This does nothing unless the test-only CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE names that stage. B4 now starts its clock at the vector stage and B7 at FTS. No budget value changed.
