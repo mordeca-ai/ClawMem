@@ -1797,9 +1797,11 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
     timer.count("fts_shed", 0);
     timer.count("fts_vec_overlap", overlapFtsVec ? 1 : 0);
   }
+  budget?.stageStarted("fts"); // a no-op outside the r4qjk.794 test seam (r4qjk.836)
   const endFts = timer.start("fts");
   if (overlapFtsVec) {
     const expansionGate = new Promise<ExpandedQuery[]>(resolve => { openExpansionGate = resolve; });
+    budget?.stageStarted("vec"); // a no-op outside the r4qjk.794 test seam (r4qjk.836)
     endVecOnce = timer.start("vec_legs");
     earlyVec = startDeadlineVecStage(vecDeadlineNow(), expansionGate, false);
     // Observed here so a throw from FTS below cannot leave this promise unhandled, and so the
@@ -1862,7 +1864,11 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   let expandedQueries: ExpandedQuery[];
   let vecLegResults: SearchResult[][];
   // The overlapped stage stamped its own start, beside FTS; every other path starts it here.
-  if (!earlyVec) endVecOnce = timer.start("vec_legs");
+  if (!earlyVec) {
+    // A no-op outside the r4qjk.794 test seam; skipped when FTS already spent the budget (r4qjk.836).
+    if (!budgetSpentAtFts) budget?.stageStarted("vec");
+    endVecOnce = timer.start("vec_legs");
+  }
   // What a finished deadline stage means for the reply; the same for the stage that ran beside FTS
   // and the one that ran after it.
   const settleDeadlineVec = ({ stage, deadline, budgetBinds, scopeStats }: Awaited<ReturnType<typeof startDeadlineVecStage>>) => {
