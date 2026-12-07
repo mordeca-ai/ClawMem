@@ -411,7 +411,9 @@ const scanThreads = (): string[] => {
 /** Worker events from the leg seam (src/vec-scan-test-seam.ts): `warm` and `entry` lines. */
 const legEvents = (event: "warm" | "entry"): number => {
   try {
-    return readFileSync(LEG_LOG, "utf8").split("\n").filter((l) => l === event).length;
+    return readFileSync(LEG_LOG, "utf8")
+      .split("\n")
+      .filter((l) => l === event).length;
   } catch {
     return 0;
   }
@@ -437,7 +439,10 @@ const ONE_SLOT = { CLAWMEM_QUERY_VEC_PARALLEL: "1" };
 type Serve = {
   post: (query: string, collection?: string) => Promise<{ status: number; body: any; ms: number }>;
   /** `post`, once a loaded worker is waiting for it (see postWarm in withServe). */
-  postWarm: (query: string, collection?: string) => Promise<{ status: number; body: any; ms: number }>;
+  postWarm: (
+    query: string,
+    collection?: string,
+  ) => Promise<{ status: number; body: any; ms: number }>;
   timings: () => Promise<Timing[]>;
 };
 
@@ -476,7 +481,9 @@ async function withServe(
     // Wait for /health, or for the serve to exit without it (a crash, with its stderr in the
     // message). No deadline: a serve that is merely slow to start under load is still starting.
     let exitedEarly = false;
-    void proc.exited.then(() => { exitedEarly = true; });
+    void proc.exited.then(() => {
+      exitedEarly = true;
+    });
     for (;;) {
       try {
         if ((await fetch(`${base}/health`)).ok) break;
@@ -594,7 +601,9 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         // deadline" is read off the outcome. The scan is blocked for 6 s, and the reply is the
         // serve's own `vec_deadline_expired` degraded answer with the FTS hits and no vector leg
         // (counts below); with the deadline off (the positive control) it is a plain array.
-        console.error(`[A1] answered in ${Math.round(ms)} ms (deadline ${A1_DEADLINE_MS} ms, scan blocked ${A1_BLOCK_MS} ms)`);
+        console.error(
+          `[A1] answered in ${Math.round(ms)} ms (deadline ${A1_DEADLINE_MS} ms, scan blocked ${A1_BLOCK_MS} ms)`,
+        );
         expect(status).toBe(200);
         expect(body.degraded).toBe(true);
         expect(body.degraded_reason).toBe("vec_deadline_expired");
@@ -705,7 +714,11 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
   test("A4: the next request after an expiry succeeds, with vector legs, on a working pool", async () => {
     await withServe(
-      { ...ONE_SLOT, CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "30000" },
+      {
+        ...ONE_SLOT,
+        CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
+        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "30000",
+      },
       async (s) => {
         // Expire a query whose leg really reached the scan (a leg still embedding at the deadline
         // dies there and logs nothing, so one expiry does not prove a scan started).
@@ -731,7 +744,11 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
   test("abandoned scans are bounded: past the cap a query sheds without starting a scan", async () => {
     await withServe(
-      { ...ONE_SLOT, CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500", CLAWMEM_VEC_LEG_TEST_BLOCK_MS: "120000" },
+      {
+        ...ONE_SLOT,
+        CLAWMEM_QUERY_VEC_DEADLINE_MS: "1500",
+        CLAWMEM_VEC_LEG_TEST_BLOCK_MS: "120000",
+      },
       async (s) => {
         // The block is at leg entry, before the embed, and each post waits for a loaded worker
         // (master-harness-r4qjk.841). A leg then becomes an abandoned scan by being taken by a
@@ -872,7 +889,9 @@ describe("clawmem query (CLI) under the deadline", () => {
       proc.exited,
     ]);
     expect(code, stderr).toBe(0);
-    console.error(`[cli deadline during load] exited after ${Math.round(performance.now() - t0)} ms`);
+    console.error(
+      `[cli deadline during load] exited after ${Math.round(performance.now() - t0)} ms`,
+    );
     expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
     expect(stderr).toContain("vec_deadline_expired");
   });
