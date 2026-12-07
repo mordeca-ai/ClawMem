@@ -4,6 +4,23 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.95 — query-budget B4/B7 start the budget's clock at the stage they assert on
+
+Two more query-budget tests no longer fail when the host is under load. B4 and B7 measured their budget from the moment the request arrived. On a throttled host, the stages before the one each test checks used up the budget first. In B4 the vector stage never ran, so its expiry count was missing. In B7 the budget ran out before the FTS worker started. The query pipeline now also tells the budget when the FTS and vector stages start, as it already did for rerank. This does nothing unless the test-only CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE names that stage. B4 now starts its clock at the vector stage and B7 at FTS. No budget value changed.
+
+- B4 and B7 pass 5 of 5 under CPUQuota=15%. Before this change, B4 failed 2 of 3 runs, and 1 of 2 on v0.36.93.
+- With the stage announcements removed and the test seam still set, both tests fail.
+- The failure blocked a land at load 40 on 16 CPUs (master-harness vn4rz.156, gate-run 20261207t173511-vvx45f).
+
+---
+
+## v0.36.94 — vec-scope-resident A7 sets the clock instead of sleeping; mine-and-diary restores the env it sets
+
+- vec-scope-resident A7 "does not extend an entry's life on a hit" now sets the clock with `setSystemTime` (t0, t0+120 ms hit, t0+240 ms miss) instead of sleeping against the 0.2 s max age. Under load the old sleeps let the "still young" query arrive past the age and miss (4/4 red on main under CPUQuota=15%). No budget widened (ADR-0213).
+- tests/e2e/mine-and-diary.test.ts restores CLAWMEM_ENABLE_AMEM and CLAWMEM_NO_LOCAL_MODELS after each test. They leaked into later files in the same bun process and turned authored-at D11 red whenever this file ran first.
+
+---
+
 ## v0.36.93 — clawmem tests: product budget/deadline races decide the asserted stage under load (query-budget B2/B8, pg-search-reranked skipped-budget candidateCount)
 
 Budget-race tests decide their stage functionally, not by host speed (ADR-0213). A test-only seam, CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE (a no-op unless set), starts the query-budget clock when the named stage starts, so query-budget B2/B8 no longer race the host's CPU to reach rerank. pg-search-reranked skipped-budget asserts the status and candidate count the observed fusion calls for, instead of assuming both arms finish under a sub-floor deadline. No production behaviour change.
