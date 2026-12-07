@@ -21,7 +21,6 @@ import { runBatchedEmbed, type DocEmbedTask, type BatchedEmbedLLM } from "../../
 import { createStore, type Store } from "../../src/store.ts";
 import type { Fragment } from "../../src/splitter.ts";
 import type { EmbeddingResult } from "../../src/llm.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
 
 function frag(content: string, label: string | null = null): Fragment {
   return { type: "section", label, content, startLine: 0 };
@@ -163,15 +162,29 @@ describe("runBatchedEmbed — TPM pacing applies only to real rate-limited cloud
     );
     const llm: BatchedEmbedLLM = { embedBatch, lastBatchTokens: 0 };
 
+    // The pacing is a setTimeout of at least requiredGapMs (a 500 ms floor, jittered), so the
+    // outcome is read off the timers the run asks for, not off how long it took (ADR-0213).
+    const realSetTimeout = globalThis.setTimeout;
+    const asked: number[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      asked.push(Number(ms ?? 0));
+      // A long wait is recorded and skipped, so a regression is a fast RED rather than a stall.
+      return (realSetTimeout as (...a: unknown[]) => unknown)(fn, Number(ms ?? 0) >= 100 ? 0 : ms, ...rest);
+    }) as typeof setTimeout;
     const start = Date.now();
-    await runBatchedEmbed(store, llm, docs, {
-      batchSize: 1, // force 2 separate batches, one per doc
-      isCloudEmbed: false,
-      tpmLimit: 1, // would force a huge delay if pacing were (incorrectly) applied
-    });
-    const elapsed = Date.now() - start;
+    try {
+      await runBatchedEmbed(store, llm, docs, {
+        batchSize: 1, // force 2 separate batches, one per doc
+        isCloudEmbed: false,
+        tpmLimit: 1, // would force a huge delay if pacing were (incorrectly) applied
+      });
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    console.error(`[embed-batching] unpaced run took ${Date.now() - start} ms`);
 
-    expect(elapsed).toBeLessThan(loadScaledBound(300, 3000)); // tpmLimit pacing would wait far longer
+    expect(embedBatch).toHaveBeenCalledTimes(2);
+    expect(asked.filter((ms) => ms >= 100)).toEqual([]); // tpmLimit pacing would have asked for a long wait
   });
 
   it("applies the TPM pacing floor between batches when isCloudEmbed=true", async () => {

@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll, beforeAll } from "bun:test";
+import { describe, it, expect, afterAll, beforeAll, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,9 @@ import {
   VecCompactRefusal,
   type VecCompactStage,
 } from "../../src/vec-compact.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const MODEL = "vec-compact-test-model";
 const NOW = "2026-01-15T00:00:00.000Z";
@@ -562,7 +565,7 @@ describe("CLI", () => {
     expect(refused.code).toBe(1);
     expect(refused.err).toContain("vec-compact refused");
     // Three CLI subprocesses: bun's 5 s default timed out under host load.
-  }, 60_000);
+  });
 });
 
 beforeAll(() => {

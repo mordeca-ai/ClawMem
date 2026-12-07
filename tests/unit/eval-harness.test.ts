@@ -533,7 +533,7 @@ describe("eval CLI (subprocess)", () => {
     expect(pass.stderr.toString()).not.toContain("Error:");
     expect(pass.exitCode).toBe(0);
     expect(pass.stdout.toString()).toContain("PASS");
-  }, 90000);
+  });
 
   it("exits 1 on gate failure in --json mode too, with parseable run.json on stdout", () => {
     const p = writeGold("cli-json", [
@@ -543,7 +543,7 @@ describe("eval CLI (subprocess)", () => {
     expect(res.exitCode).toBe(1);
     const parsed = JSON.parse(res.stdout.toString());
     expect(parsed.gates.pass).toBe(false);
-  }, 60000);
+  });
 
   it("rejects malformed integers and a missing --db snapshot up front", () => {
     const p = writeGold("cli-bad", [
@@ -558,5 +558,5 @@ describe("eval CLI (subprocess)", () => {
     const badDb = runCli(["--gold", p, "--db", "/tmp/clawmem-eval-no-such-snapshot.sqlite"]);  // safe: negative probe: the CLI dies on !existsSync(--db) before opening anything; never created
     expect(badDb.exitCode).toBe(1);
     expect(badDb.stderr.toString()).toContain("snapshot not found");
-  }, 60000);
+  });
 });

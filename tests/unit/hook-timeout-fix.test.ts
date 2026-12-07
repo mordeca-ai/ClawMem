@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, afterEach, setDefaultTimeout } from "bun:test";
 import { Database } from "bun:sqlite";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,11 @@ import { createStore, prewarmVectors, startPeriodicPrewarm, resolvePrewarmInterv
 import { hashContent } from "../../src/indexer.ts";
 import { wasPromptSeenRecently } from "../../src/hooks.ts";
 import { clearConfigCache } from "../../src/config.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
+
+const busyTimeoutOf = (db: Database) => (db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
 
 /**
  * Regression tests for the context-surfacing UserPromptSubmit hook timing out
@@ -69,8 +73,10 @@ describe("initializeDatabase — the backfill is read-guarded (Change 1)", () =>
       }
       const elapsed = Date.now() - t0;
 
+      // The held writer lock never lets go, so an init that took a write lock would wait out the 4 s
+      // busy_timeout and then throw SQLITE_BUSY: not throwing is the outcome, at any host load.
+      console.error(`[hook-timeout-fix] guarded backfill open took ${elapsed} ms`);
       expect(threw).toBe(false);            // must NOT SQLITE_BUSY out
-      expect(elapsed).toBeLessThan(loadScaledBound(1500, 3900)); // must NOT wait out the 4s busy_timeout
     } finally {
       try { holder.exec("ROLLBACK"); } catch { /* ignore */ }
       holder.close();
@@ -257,7 +263,10 @@ describe("wasPromptSeenRecently — dedup write is fail-open under contention (B
 
       expect(threw).toBe(false);           // fail-open: contended dedup write must not throw
       expect(typeof result).toBe("boolean"); // still returns the READ-based verdict
-      expect(elapsed).toBeLessThan(loadScaledBound(1500, 3900)); // bounded by the 500ms cap, not the 4000ms default
+      // Bounded by the 500 ms cap, not the 4000 ms open default: the handle is still on the cap
+      // after the contended write, so it cannot have waited longer (ADR-0213: no clock).
+      console.error(`[hook-timeout-fix] contended dedup write took ${elapsed} ms`);
+      expect(busyTimeoutOf(store.db)).toBe(500);
     } finally {
       if (prevWindow === undefined) delete process.env.CLAWMEM_HOOK_DEDUP_WINDOW_SEC;
       else process.env.CLAWMEM_HOOK_DEDUP_WINDOW_SEC = prevWindow;
@@ -308,7 +317,10 @@ describe("resolveStore forwards the busy_timeout cap to a NAMED vault (B3 High-f
       const elapsed = Date.now() - t0;
 
       expect(threw).toBe(true);           // contended write does hit SQLITE_BUSY (caller swallows it)
-      expect(elapsed).toBeLessThan(loadScaledBound(1500, 4900)); // bounded by the 500ms cap, NOT the 5000ms default
+      // Bounded by the 500 ms cap, NOT the 5000 ms default: the named-vault handle carries the cap
+      // the hook asked for, read off the handle rather than timed (ADR-0213).
+      console.error(`[hook-timeout-fix] contended skill-vault write took ${elapsed} ms`);
+      expect(busyTimeoutOf(s.db)).toBe(500);
     } finally {
       if (prevVaults === undefined) delete process.env.CLAWMEM_VAULTS;
       else process.env.CLAWMEM_VAULTS = prevVaults;

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 
 /**
  * #343 remediation — production-boundary tests for the shared causal pipeline (v0.32.0):
@@ -23,6 +23,9 @@ import { setDefaultLlamaCpp } from "../../src/llm.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { adaptiveTraversal, mpfpTraversal } from "../../src/graph-traversal.ts";
 import { runCausalRetrieval, hasCausalSignal, hasTimelineSignal, baseAdmissible } from "../../src/causal-retrieval.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 // Per-run unique root: fixed /tmp paths are clobbered by overlapping runs and poisoned by stale -wal/-shm sidecars (vn4rz.79).
 const TEST_ROOT = mkdtempSync(join(tmpdir(), "clawmem-causal-boundary-"));
@@ -232,7 +235,7 @@ beforeAll(async () => {
 
   restServer = startServer(seedStore, 0);
   // Importing and connecting the MCP server outlasts bun's 5 s hook default at load 20+, on 1.3.13 and 1.4.4 alike.
-}, 60_000);
+});
 
 afterAll(() => {
   try { restServer?.stop(true); } catch { /* stopped */ }

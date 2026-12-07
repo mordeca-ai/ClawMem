@@ -10,7 +10,7 @@
  * run_key collision; and the production Stop-handler call-site lock under
  * off / shadow / on.
  */
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -28,6 +28,9 @@ import {
 import { decisionExtractor } from "../../src/hooks/decision-extractor.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
 import { createHash } from "node:crypto";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 let store: Store;
 let dir: string;
@@ -714,7 +717,7 @@ describe("decisionExtractor boundary (off / shadow / on)", () => {
     const candidateSignature = "task: search result | query: The team adopted bun as the build runtime";
     expect(embedTexts.filter(t => t === candidateSignature)).toHaveLength(0);
     expect(embedTexts.length).toBeLessThanOrEqual(1);
-  }, 20_000);
+  });
 
   test("checkMergePolicy dedup embedding obeys its absolute deadline: past it, no embed starts", async () => {
     (store as any).ensureVecTable(4);

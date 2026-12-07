@@ -34,11 +34,14 @@
 //      file-system lock and cannot reproduce this bug at all — that's why
 //      pre-existing tests/integration/store.test.ts missed this regression.
 
-import { describe, test, expect } from "bun:test";
+import { describe, test, expect, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const STORE_PATH = resolve(REPO_ROOT, "src/store.ts");
@@ -165,5 +168,5 @@ describe("Issue #13 — PRAGMA ordering protects against concurrent-init SQLITE_
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 });

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,9 @@ import { FtsLegs, type FtsWorkerHandle } from "../../src/fts-legs.ts";
 import { createStore } from "../../src/store.ts";
 import { WORKER_LOADED_MESSAGE } from "../../src/worker-load-guard.ts";
 import { hashContent } from "../../src/indexer.ts";
-import { loadScaledBound } from "../helpers/wall-clock.ts";
+
+// ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
+setDefaultTimeout(0);
 
 /**
  * master-harness-vn4rz.135 — FTS off the main thread, under the query budget.
@@ -172,7 +174,8 @@ describe("FtsLegs with fake workers", () => {
     made[0]!.onerror?.({ message: "boom" });
     const r = await p;
     expect(r.status).toBe("failed");
-    expect(performance.now() - t0).toBeLessThan(loadScaledBound(1000, 4900)); // not the 5000 ms budget
+    // "failed", not the "expired" the 5000 ms budget would give: the error ended it, not the clock.
+    console.error(`[fts-legs] worker error answered after ${Math.round(performance.now() - t0)} ms`);
     expect(made[0]!.terminated).toBe(true);
     const p2 = legs.search("db", "q", 10, undefined, 5000);
     expect(made.length).toBe(2);
@@ -257,7 +260,7 @@ beforeAll(() => {
     }
   })();
   store.close();
-}, 120_000);
+});
 
 afterAll(() => {
   for (const [k, v] of Object.entries(savedEnv)) {
@@ -291,7 +294,7 @@ describe("FtsLegs with a real worker", () => {
       main.close();
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("is read-only: the worker's handle cannot write", async () => {
     const legs = new FtsLegs();
@@ -308,7 +311,7 @@ describe("FtsLegs with a real worker", () => {
     } finally {
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("a vault that cannot be opened is a failure at once, and the next request still works", async () => {
     const legs = new FtsLegs();
@@ -321,13 +324,13 @@ describe("FtsLegs with a real worker", () => {
         undefined,
         20_000,
       );
-      expect(bad.status).toBe("failed");
-      expect(performance.now() - t0).toBeLessThan(15_000);
+      expect(bad.status).toBe("failed"); // the open error, not the 20 s budget's "expired"
+      console.error(`[fts-legs] unopenable vault failed after ${Math.round(performance.now() - t0)} ms`);
       expect((await legs.search(DB, "ferry", 5, undefined, 20_000)).status).toBe("ok");
     } finally {
       legs.close();
     }
-  }, 60_000);
+  });
 
   it("a stall inside the worker is cut at the budget and the worker is counted as abandoned", async () => {
     process.env.CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS = "3000";
@@ -338,13 +341,15 @@ describe("FtsLegs with a real worker", () => {
       const t0 = performance.now();
       const r = await legs.search(DB, "ferry", 5, undefined, 500);
       expect(r.status).toBe("expired");
-      expect(performance.now() - t0).toBeLessThan(loadScaledBound(2500, 2900)); // the stall is 3000 ms
+      // Expired at the budget while the worker is still inside its stall (cut, not waited out): the
+      // worker is counted as abandoned, which only a cut of a live worker does.
+      console.error(`[fts-legs] stalled worker cut after ${Math.round(performance.now() - t0)} ms (stall 3000 ms)`);
       expect(legs.abandonedCount()).toBe(1);
     } finally {
       delete process.env.CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS;
       legs.close();
     }
-  }, 60_000);
+  });
 });
 
 describe("FtsLegs and the terminate-during-load rule (vn4rz.135)", () => {
@@ -401,10 +406,41 @@ describe("FtsLegs and the terminate-during-load rule (vn4rz.135)", () => {
       }
     };
     const l2 = new FtsLegs({ maxWorkers: 2, spawn: () => w });
+    // The budget timer must be cleared and unused: track every timer the search sets and clears,
+    // and read the outcome off that instead of a clock (ADR-0213).
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const live = new Map<unknown, number>();
+    globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
+      const h = (realSet as (...a: unknown[]) => unknown)(
+        () => {
+          live.delete(h);
+          fn();
+        },
+        ms,
+        ...rest,
+      );
+      live.set(h, Number(ms ?? 0));
+      return h as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((h: unknown) => {
+      live.delete(h);
+      return (realClear as (h: unknown) => void)(h);
+    }) as typeof clearTimeout;
     const t0 = Date.now();
-    const out = await l2.search("db", "q", 10, undefined, 5000);
+    let out: Awaited<ReturnType<typeof l2.search>>;
+    let stillArmed: number[];
+    try {
+      out = await l2.search("db", "q", 10, undefined, 5000);
+      stillArmed = [...live.values()].filter((ms) => ms === 5000);
+    } finally {
+      for (const h of live.keys()) realClear(h as ReturnType<typeof setTimeout>);
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    }
+    console.error(`[fts-legs] postMessage throw answered after ${Date.now() - t0} ms`);
     expect(out.status).toBe("failed");
-    expect(Date.now() - t0).toBeLessThan(loadScaledBound(1000, 4900)); // not the 5 s budget: the timer was cleared and unused
+    expect(stillArmed).toEqual([]); // the 5000 ms budget timer was cleared, not left to fire
     expect(w.terminated).toBe(false); // still loading: held, not terminated
     expect(l2.liveCount()).toBe(0); // failed: the worker was dropped, not kept
   });

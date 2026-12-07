@@ -237,11 +237,16 @@ describe("store.expandQuery with a cache-write guard (vn4rz.140)", () => {
     const want = GOOD_SET.map((g) => ({ type: g.type, query: g.text }));
     holder.exec("BEGIN IMMEDIATE");
     try {
-      const guard = createCacheWriteGuard(50);
+      let during = -1;
+      const guard = createCacheWriteGuard(50, undefined, () => {
+        during = (store.db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
+      });
+      // The wait is the handle's busy_timeout while the write runs, so it is read off the handle
+      // there (ADR-0213, r4qjk.788): a guard on 50 ms cannot wait out the 5000 ms default it replaces.
       const t0 = performance.now();
       expect(await store.expandQuery(GOOD_QUERY, undefined, undefined, guard)).toEqual(want);
-      // The handle's 5000 ms busy_timeout is what this replaces.
-      expect(performance.now() - t0).toBeLessThan(2000);
+      console.error(`[expansion-anchor] guarded write dropped after ${Math.round(performance.now() - t0)} ms`);
+      expect(during).toBe(50);
       expect(guard.dropped).toBe(1);
     } finally {
       holder.exec("ROLLBACK");
