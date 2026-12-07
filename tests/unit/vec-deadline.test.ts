@@ -423,6 +423,8 @@ type QueryBody = Hit[] | { degraded: boolean; degraded_reason: string; hits: Hit
 
 type Serve = {
   post: (query: string, collection?: string) => Promise<{ status: number; body: any; ms: number }>;
+  /** `post`, once a loaded worker is waiting for it (see postWarm in withServe). */
+  postWarm: (query: string, collection?: string) => Promise<{ status: number; body: any; ms: number }>;
   timings: () => Promise<Timing[]>;
 };
 
@@ -435,25 +437,11 @@ type Serve = {
  */
 async function expireAtScan(s: Serve, query: string, collection?: string) {
   for (;;) {
-    const res = await s.post(query, collection);
+    const res = await s.postWarm(query, collection);
     expect(res.status).toBe(200);
     expect(res.body.degraded).toBe(true);
     if (scanThreads().length > 0) return res;
   }
-}
-
-/**
- * Post a query that blocks natively at leg entry, once a loaded worker is waiting for it
- * (master-harness-r4qjk.841). `posted` is how many posts of this kind came before: each expiry
- * retires the pool and warms the next worker, so the post after `posted` expiries waits for
- * warm event number `posted + 1`. Under CPU starvation a worker booted by the post itself is
- * still loading at the deadline, and a worker that has not loaded counts as nothing abandoned,
- * so a leg is only abandoned if it lands on a worker that is already up. Observed, not slept for:
- * no timeout and no attempt count, the wait ends on the worker's own warm line.
- */
-async function postOnWarmWorker(s: Serve, query: string, posted: number) {
-  while (legEvents("warm") <= posted) await sleep(50);
-  return s.post(query);
 }
 
 async function withServe(
@@ -486,16 +474,28 @@ async function withServe(
       await sleep(100);
     }
     let finished: string | undefined;
+    const post: Serve["post"] = async (query, collection) => {
+      const t0 = performance.now();
+      const res = await fetch(`${base}/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, limit: 5, ...(collection ? { collection } : {}) }),
+      });
+      const body = await res.json();
+      return { status: res.status, body, ms: performance.now() - t0 };
+    };
+    // Each expiry retires the pool and warms the next worker (VecDeadlineLegs.keepWarm), so the
+    // Nth warmed post waits for warm event N + 1 from the worker's own seam line. A worker booted
+    // by the post itself is still loading at the deadline under CPU starvation, and a worker
+    // that has not loaded counts as nothing abandoned and starts no scan (master-harness-r4qjk.841).
+    // Observed, not slept for: no timeout and no attempt count, the wait ends on the warm line.
+    let warmed = 0;
     await fn({
-      post: async (query, collection) => {
-        const t0 = performance.now();
-        const res = await fetch(`${base}/query`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, limit: 5, ...(collection ? { collection } : {}) }),
-        });
-        const body = await res.json();
-        return { status: res.status, body, ms: performance.now() - t0 };
+      post,
+      postWarm: async (query, collection) => {
+        const need = ++warmed;
+        while (legEvents("warm") < need) await sleep(50);
+        return post(query, collection);
       },
       timings: async () => {
         proc.kill(9);
@@ -726,9 +726,8 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
         // Post until a shed. There is no deadline, and with shedding broken the loop never ends:
         // a hang the outer runner's liveness check names.
         let shed: Awaited<ReturnType<Serve["post"]>> | undefined;
-        let posted = 0;
         while (!shed) {
-          const res = await postOnWarmWorker(s, Q_BLOCK, posted++);
+          const res = await s.postWarm(Q_BLOCK);
           if (res.body.degraded_reason === "vec_deadline_shed") shed = res;
           else expect(res.body.degraded_reason).toBe("vec_deadline_expired");
         }
@@ -753,10 +752,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
       async (s) => {
         // Count legs that really entered the block, not posts, and post each on a loaded worker
         // (master-harness-r4qjk.841): under load a leg posted to a booting worker dies unseen.
-        let posted = 0;
-        while (legEvents("entry") < VEC_DEADLINE_MAX_ABANDONED) {
-          await postOnWarmWorker(s, Q_BLOCK, posted++);
-        }
+        while (legEvents("entry") < VEC_DEADLINE_MAX_ABANDONED) await s.postWarm(Q_BLOCK);
         // Then wait on the outcome, not a guess at how long the blocks and their `close` take:
         // once they end the count drops and a query gets to try. If an ended scan kept counting,
         // every query would shed until the stale cutoff, and the loop would not end.
