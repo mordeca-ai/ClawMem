@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { copyFileSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -524,19 +524,28 @@ describe("max age (A7)", () => {
     expect(st.chunksRead).toBeGreaterThan(before.chunksRead);
   });
 
-  it("does not extend an entry's life on a hit", async () => {
+  // The entry's age is read from Date.now(), so the test sets the clock rather than
+  // sleeping against the 200 ms age: under load a real sleep let the "still young"
+  // query arrive past the age and miss (r4qjk.839, ADR-0213).
+  it("does not extend an entry's life on a hit", () => {
     seed(writer, "c", 10);
     process.env[MB] = "16";
     process.env[MAX_AGE] = "0.2";
-    query(dbPath, "c");
-    query(dbPath, "c");
-    expect(vecScopeScanStats().residentHits).toBe(1);
-    await Bun.sleep(120);
-    query(dbPath, "c"); // still young: a hit, which must not restart the clock
-    expect(vecScopeScanStats().residentHits).toBe(2);
-    await Bun.sleep(120);
-    query(dbPath, "c");
-    expect(vecScopeScanStats().residentHits).toBe(2);
+    const t0 = Date.parse(NOW);
+    try {
+      setSystemTime(new Date(t0));
+      query(dbPath, "c");
+      query(dbPath, "c");
+      expect(vecScopeScanStats().residentHits).toBe(1);
+      setSystemTime(new Date(t0 + 120));
+      query(dbPath, "c"); // still young: a hit, which must not restart the clock
+      expect(vecScopeScanStats().residentHits).toBe(2);
+      setSystemTime(new Date(t0 + 240)); // 240 ms from load, 120 ms from the last hit
+      query(dbPath, "c");
+      expect(vecScopeScanStats().residentHits).toBe(2);
+    } finally {
+      setSystemTime();
+    }
   });
 });
 

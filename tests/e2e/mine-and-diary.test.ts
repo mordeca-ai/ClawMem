@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import {
   createStore,
   type Store,
@@ -10,6 +10,19 @@ import { join } from "path";
 import { tmpdir } from "os";
 
 let store: Store;
+
+// These two settings are process-wide: restore them after each test so they do not
+// leak into later files in the same bun process (authored-at D11 counts A-MEM calls
+// and went red when this file ran first in its process; r4qjk.839 sweep).
+const ENV_KEYS = ["CLAWMEM_ENABLE_AMEM", "CLAWMEM_NO_LOCAL_MODELS"] as const;
+const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+
+afterEach(() => {
+  for (const k of ENV_KEYS) {
+    if (savedEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = savedEnv[k];
+  }
+});
 
 beforeEach(() => {
   // Disable A-MEM enrichment (needs LLM server, not available in tests)
