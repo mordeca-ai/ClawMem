@@ -4,6 +4,12 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.93 — clawmem tests: product budget/deadline races decide the asserted stage under load (query-budget B2/B8, pg-search-reranked skipped-budget candidateCount)
+
+Budget-race tests decide their stage functionally, not by host speed (ADR-0213). A test-only seam, CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE (a no-op unless set), starts the query-budget clock when the named stage starts, so query-budget B2/B8 no longer race the host's CPU to reach rerank. pg-search-reranked skipped-budget asserts the status and candidate count the observed fusion calls for, instead of assuming both arms finish under a sub-floor deadline. No production behaviour change.
+
+---
+
 ## v0.36.92 — clawmem suite: remaining wall-clock pass/fail bounds outside r4qjk.788's listed sites (loadScaledBound users, query-budget A/L/G, vec-deadline CLI bounds, explicit per-test timeouts)
 
 Tests no longer pass or fail on wall-clock bounds (ADR-0213), completing r4qjk.788:

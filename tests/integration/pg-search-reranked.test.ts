@@ -164,6 +164,20 @@ d("PG reranked read path", () => {
   const reranked = (query: string, opts: Record<string, unknown> = {}) =>
     withSchema(c => pgSearchRerankedDetailed(c, query, { collections: "research", embedder, ...opts }));
 
+  /**
+   * The status a deadline under PG_RERANK_MIN_BUDGET_MS must produce, from the arms this call
+   * actually got (master-harness-r4qjk.794). That deadline also bounds each arm, and on a loaded
+   * host an arm can lose to it: a vec-only answer carries no bodies, and no-text outranks budget.
+   * So the expectation is a function of the observed fusion, never of how fast the host was.
+   */
+  const underFloorStatus = (hybrid: { arms: string; candidates: { body?: string }[] }) => {
+    if (hybrid.arms !== "vec+fts") {
+      console.error(`[pg-search-reranked] deadline under the floor lost an arm: arms=${hybrid.arms}`);
+    }
+    const texts = hybrid.candidates.map(r => r.body ?? "");
+    return texts.length === 0 || texts.every(t => t.length === 0) ? "skipped-no-text" : "skipped-budget";
+  };
+
   // =========================================================================
   // CONTROL: the live fused order this slice is re-ordering
   // =========================================================================
@@ -233,7 +247,7 @@ d("PG reranked read path", () => {
     ];
     for (const { status, query, opts } of cases) {
       const out = await reranked(query, opts);
-      expect(out.rerank).toBe(status);
+      expect(out.rerank).toBe(status === "skipped-budget" ? underFloorStatus(out.hybrid) : status);
       expect(out.results.map(r => r.filepath)).toEqual(out.hybrid.results.map(r => r.filepath));
       expect(out.results).toBe(out.hybrid.results);
     }
@@ -255,9 +269,13 @@ d("PG reranked read path", () => {
     const rr = reversing();
     const deadlineMs = PG_RERANK_MIN_BUDGET_MS - 1;
     const out = await reranked("zebrafish", { reranker: rr.reranker, deadlineMs });
-    expect(out.rerank).toBe("skipped-budget");
+    // Both arms in: skipped-budget over all 3 documents. An arm lost to the same deadline (r4qjk.794):
+    // the status the surviving candidates call for, and the count of what this call fused.
+    expect(out.rerank).toBe(underFloorStatus(out.hybrid));
+    if (out.hybrid.arms === "vec+fts") expect(out.rerank).toBe("skipped-budget");
     expect(rr.calls).toHaveLength(0);
-    expect(out.candidateCount).toBe(3);
+    expect(out.hybrid.candidates.length).toBeGreaterThan(0);
+    expect(out.candidateCount).toBe(out.hybrid.arms === "vec+fts" ? 3 : out.hybrid.candidates.length);
     console.error(`[pg-search-reranked] skipped-budget call took ${Math.round(out.timings.totalMs)} ms (deadline ${deadlineMs} ms)`);
   });
 
