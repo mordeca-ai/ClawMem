@@ -792,27 +792,39 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_VEC_DEADLINE_MS", () => 
 
 describe("clawmem query (CLI) under the deadline", () => {
   it("prints the usual array, notes the drop on stderr, and exits without waiting for the scan", async () => {
-    writeFileSync(SCAN_LOG, "");
-    const t0 = performance.now();
-    const proc = Bun.spawn([process.execPath, "src/clawmem.ts", "query", Q_BLOCK, "--json"], {
-      cwd: REPO_ROOT,
-      env: serveEnv({
-        CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
-        CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
-      }),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    expect(code, stderr).toBe(0);
-    console.error(`[cli deadline] exited after ${Math.round(performance.now() - t0)} ms`);
-    expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
-    expect(stderr).toContain("vec_deadline_expired");
-    expect(scanThreads()).toEqual(["worker"]);
+    // The worker must be blocked natively when the deadline cuts, or "exits without waiting" proves
+    // nothing. Whether a one-shot CLI gets a worker that far inside its deadline is the host's
+    // business: under CPU starvation worker boot outlasts 5 s and the cut lands during load, with
+    // nothing blocked. So run the CLI until a run's own leg-entry line shows the worker was blocked
+    // at the cut (master-harness-r4qjk.841). Every run, observed or not, must still print the array
+    // and exit 0; there is no attempt count, and a CLI that waited for the block would hang here.
+    for (;;) {
+      writeFileSync(SCAN_LOG, "");
+      writeFileSync(LEG_LOG, "");
+      const t0 = performance.now();
+      const proc = Bun.spawn([process.execPath, "src/clawmem.ts", "query", Q_BLOCK, "--json"], {
+        cwd: REPO_ROOT,
+        env: serveEnv({
+          CLAWMEM_QUERY_VEC_DEADLINE_MS: "5000",
+          CLAWMEM_VEC_LEG_TEST_BLOCK_MS: "3600000", // an hour: the CLI can only finish by not waiting for it
+        }),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code, stderr).toBe(0);
+      console.error(`[cli deadline] exited after ${Math.round(performance.now() - t0)} ms`);
+      expect((JSON.parse(stdout) as Hit[]).map((h) => h.file)).toContain("alpha/ferry.md");
+      expect(stderr).toContain("vec_deadline_expired");
+      if (legEvents("entry") > 0) {
+        expect(scanThreads()).toEqual([]); // blocked before the embed, so no scan ran
+        return;
+      }
+    }
   });
 
   // vn4rz.135: a cut during worker load holds the terminate until the load ends, and the leg already
