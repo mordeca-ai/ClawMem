@@ -815,14 +815,17 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
   });
 
   test("B4: the budget's own cut is counted as query_budget_expired, not vec_deadline_expired", async () => {
-    // No vector deadline of its own: the budget is what ends the blocked scan.
+    // No vector deadline of its own: the budget is what ends the blocked scan. The budget's clock
+    // starts when the vector stage does (r4qjk.836): timed from arrival, FTS and expansion spent it
+    // first on a throttled host, the vector stage never ran, and vec_deadline_expired was never counted.
     await withServe(
-      { CLAWMEM_QUERY_BUDGET_MS: "1500", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "6000" },
+      { CLAWMEM_QUERY_BUDGET_MS: "1500", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "6000" },
       async (s) => {
         const r = await s.post(Q_BLOCK);
         expect(r.status).toBe(200);
         expect(r.body.degraded_reason).toBe("query_budget_expired");
         const [t] = await s.timings();
+        expect(t!.stages.vec_legs).toBeDefined(); // the scan the budget cut really ran
         expect(t!.counts.query_budget_expired).toBe(1);
         expect(t!.counts.vec_deadline_expired).toBe(0);
       },
@@ -866,10 +869,13 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
 
   test("B7: a budget spent during FTS is cut there: no FTS hits, vector stage and rerank skipped, still a 200", async () => {
     // FTS runs in a worker (vn4rz.135), so the budget cuts the stall instead of waiting it out.
+    // The budget's clock starts when FTS does (r4qjk.836): timed from arrival, a throttled host spent
+    // the 600 ms before the FTS worker started, so the stall was never the thing the budget cut.
     rerankCalls = 0;
     await withServe(
       {
         CLAWMEM_QUERY_BUDGET_MS: "600",
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "fts",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS: "4000",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH: "cutoffprobe",
       },
