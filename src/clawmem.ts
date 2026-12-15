@@ -68,7 +68,7 @@ import type { Store as StoreType } from "./store.ts";
 import type { ConversationChunk } from "./normalize.ts";
 import { detectBeadsProject } from "./beads.ts";
 import { applyCompositeScoring, hasRecencyIntent, HALF_LIVES, type EnrichedResult } from "./memory.ts";
-import { enrichResults, toRanked, fuseAndRerank, hasStrongFtsSignal, ftsBypassEnabled, applyQueryVecLegCap, queryVecExpansionLegCap, type RankedResult } from "./search-utils.ts";
+import { enrichResults, toRanked, fuseAndRerank, hasStrongFtsSignal, ftsBypassEnabled, applyQueryVecLegCap, queryVecExpansionLegCap, queryRerankCap, QUERY_RERANK_CAP_DEFAULT, type RankedResult } from "./search-utils.ts";
 import { vecLegParallelism, runVecLegs, createWorkerLegPool, runVecLegsOverlapped, settlesImmediately } from "./vec-legs.ts";
 import { residentScopeCapBytes, scopedScanEnabled, vecScopeScanStats } from "./vec-scope-scan.ts";
 import { QueryTimer, queryTimingEnabled } from "./query-timing.ts";
@@ -1685,9 +1685,11 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   // Budget-aware retrieval pool (73tb.23): the per-arm pre-fusion fetch must scale with the
   // requested `limit`, mirroring vsearch's `limit*2` oversample, so gold at vector-rank
   // limit-1..limit*2 can enter fusion instead of being capped out at a hardcoded 20.
-  // RERANK_CAP floors small `-n` at 30 so low-k queries keep a usable candidate pool.
-  const RERANK_CAP = Math.max(limit, 30);
-  const POOL = RERANK_CAP * 2;
+  // The floor of 30 keeps a usable candidate pool for a small `-n`. CLAWMEM_QUERY_RERANK_CAP
+  // (uvnhf.46.5) lowers only how many fused candidates are reranked, never what each arm fetches,
+  // so fusion picks its top candidates from the same pool either way.
+  const RERANK_CAP = queryRerankCap(limit);
+  const POOL = Math.max(RERANK_CAP, QUERY_RERANK_CAP_DEFAULT) * 2;
 
   // Step 1: BM25 for strong signal check
   // With a budget, FTS runs in a worker and is awaited against what the budget has left, so it is

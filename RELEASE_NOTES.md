@@ -4,6 +4,12 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.98 — CLAWMEM_QUERY_RERANK_CAP caps the candidates a query reranks
+
+`CLAWMEM_QUERY_RERANK_CAP=<n>` sets how many fused candidates the CLI `query` (and `clawmem serve`'s `POST /query`) sends to the reranker. The default stays 30, or `limit` when that is larger, and the cap never goes below `limit`. Each retrieval arm still fetches the same pool, so fusion ranks the same candidates. Use it where a caller keeps a few hits under a short time budget: rerank time grows with the number of candidates.
+
+---
+
 ## v0.36.97 — vec-deadline abandoned-scan tests reach the shed from an observed loaded worker
 
 The vec-deadline tests that need abandoned scans no longer hang when the host is starved for CPU. "Abandoned scans are bounded" kept posting a blocking query until one was shed. A shed needs two workers terminated while blocked inside a scan. Under a 15% CPU quota, worker boot plus embed outlasted the 1500 ms deadline, so every leg was terminated before it reached the scan, nothing stayed abandoned and the loop never ended. The tests now wait for a loaded worker before each post, and a test-only seam blocks the worker natively at leg entry, before the embed. They serve with a one-slot leg pool, where at most the cap's number of legs can be taken. The seam does nothing unless a CLAWMEM_VEC_LEG_TEST_* variable is set. No deadline or timeout changed.
