@@ -89,6 +89,12 @@ The LLM generates lex (keyword), vec (semantic), and hyde (hypothetical answer) 
 
 Routing by type matters because a keyword expansion ("auth token refresh") is useless to a dense vector model, and a hypothetical-answer passage (hyde) is mostly stopword noise to BM25. Searching every variant on both backends — the earlier behavior — fed each leg the input it handles worst, diluting RRF with low-quality lists.
 
+## Rerank cap
+
+The CLI `query`, and `clawmem serve`'s `POST /query` that runs it, rerank the top 30 fused candidates, or `limit` when that is larger. `CLAWMEM_QUERY_RERANK_CAP=<n>` changes the 30. An unset or empty value, or anything other than a positive integer, keeps it. The cap never goes below `limit`, because candidates past it are dropped from the answer.
+
+Rerank time grows with the number of candidates, so a lower cap suits a caller that keeps a few hits under a short budget. The cap changes only the rerank: each retrieval arm still fetches 60 or more candidates, so fusion ranks the same pool. A document that fusion places below the cap can no longer be lifted by the reranker, so check the top hits on real queries before lowering it. The MCP `query` tool, the REST hybrid search modes and the Postgres path do not read this variable.
+
 ## Vector-leg cap
 
 Each vec or hyde expansion runs its own vector search. On sqlite an unscoped vector search scans the whole `vectors_vec` table: about 0.7-1.4s per leg on a 341k-fragment vault. A query with two vec legs and one hyde leg pays that four times. A collection-scoped leg the scoped scan serves (below) costs far less, so the cap matters mainly for unscoped and large-scope queries.

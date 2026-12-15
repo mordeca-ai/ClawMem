@@ -342,6 +342,29 @@ export function queryExpansionDisabled(): boolean {
 }
 
 // =============================================================================
+// Rerank cap for hybrid query (master-harness-uvnhf.46.5)
+// =============================================================================
+
+/** Fused candidates `query` reranks by default, when `limit` asks for fewer. */
+export const QUERY_RERANK_CAP_DEFAULT = 30;
+
+/**
+ * How many fused candidates a `query` sends to the reranker, read from
+ * CLAWMEM_QUERY_RERANK_CAP. Unset, empty, or anything but a positive integer keeps the
+ * default of 30. Never below `limit`: the candidates past the cap are dropped from the
+ * answer, so a smaller cap would return fewer hits than asked for.
+ *
+ * Why it exists: the reranker scores every candidate, so its time grows with the cap. A
+ * caller that keeps 3 hits under a turn-time budget has no use for 30 scores (the rerank
+ * was 559-820 ms of a 0.8-1.2 s query). Read at call time, like the other query knobs.
+ */
+export function queryRerankCap(limit: number): number {
+  const raw = process.env.CLAWMEM_QUERY_RERANK_CAP?.trim();
+  const cap = raw && /^[1-9]\d*$/.test(raw) ? Number(raw) : QUERY_RERANK_CAP_DEFAULT;
+  return Math.max(limit, cap);
+}
+
+// =============================================================================
 // Vector-leg cap for hybrid query (master-harness-vn4rz.92)
 // =============================================================================
 
