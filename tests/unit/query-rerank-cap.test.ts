@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
-import { QUERY_RERANK_CAP_DEFAULT, queryRerankCap } from "../../src/search-utils.ts";
+import {
+  QUERY_RERANK_CAP_DEFAULT,
+  queryRerankCap,
+} from "../../src/search-utils.ts";
 
 // ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
 setDefaultTimeout(0);
@@ -36,7 +39,9 @@ function withKnob<T>(value: string | undefined, fn: () => T): T {
 describe("queryRerankCap — env parsing", () => {
   it("keeps the default when unset, empty, zero, negative, fractional or non-numeric", () => {
     for (const v of [undefined, "", "  ", "0", "-1", "1.5", "ten", "10x"]) {
-      expect(withKnob(v, () => queryRerankCap(3))).toBe(QUERY_RERANK_CAP_DEFAULT);
+      expect(withKnob(v, () => queryRerankCap(3))).toBe(
+        QUERY_RERANK_CAP_DEFAULT,
+      );
     }
   });
 
@@ -70,7 +75,14 @@ describe("CLI query — the cap reaches the reranker (subprocess)", () => {
         const body = `# Ferry note ${i}\n\n${"orbital ferry schedule ".repeat(DOCS - i)}\nnote ${i}\n`;
         const hash = hashContent(body + i);
         store.insertContent(hash, body, now);
-        store.insertDocument("testcol", `note-${i}.md`, `Ferry note ${i}`, hash, now, now);
+        store.insertDocument(
+          "testcol",
+          `note-${i}.md`,
+          `Ferry note ${i}`,
+          hash,
+          now,
+          now,
+        );
       }
     } finally {
       store.db.close();
@@ -86,16 +98,26 @@ describe("CLI query — the cap reaches the reranker (subprocess)", () => {
         const { documents } = (await req.json()) as { documents: string[] };
         reranked.push(documents);
         return Response.json({
-          results: documents.map((_, index) => ({ index, relevance_score: 1 - index / 100 })),
+          results: documents.map((_, index) => ({
+            index,
+            relevance_score: 1 - index / 100,
+          })),
         });
       },
     });
 
     /** One `query` run: the documents the reranker got, and the number of hits returned. */
-    async function run(limit: number, cap?: string): Promise<{ sent: string[]; hits: number }> {
+    async function run(
+      limit: number,
+      cap?: string,
+    ): Promise<{ sent: string[]; hits: number }> {
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries(process.env)) {
-        if (value !== undefined && !key.startsWith("CLAWMEM_") && key !== "INDEX_PATH")
+        if (
+          value !== undefined &&
+          !key.startsWith("CLAWMEM_") &&
+          key !== "INDEX_PATH"
+        )
           env[key] = value;
       }
       const url = `http://127.0.0.1:${server.port}`;
@@ -115,7 +137,15 @@ describe("CLI query — the cap reaches the reranker (subprocess)", () => {
       fresh.db.close();
       const start = reranked.length;
       const proc = Bun.spawn(
-        [process.execPath, CLI, "query", "orbital ferry schedule", "--json", "-n", String(limit)],
+        [
+          process.execPath,
+          CLI,
+          "query",
+          "orbital ferry schedule",
+          "--json",
+          "-n",
+          String(limit),
+        ],
         { env, stdout: "pipe", stderr: "pipe" },
       );
       const [stdout, stderr, code] = await Promise.all([
@@ -124,7 +154,10 @@ describe("CLI query — the cap reaches the reranker (subprocess)", () => {
         proc.exited,
       ]);
       expect(code, `query failed: ${stderr}`).toBe(0);
-      return { sent: reranked.slice(start).flat(), hits: JSON.parse(stdout).length };
+      return {
+        sent: reranked.slice(start).flat(),
+        hits: JSON.parse(stdout).length,
+      };
     }
 
     try {
