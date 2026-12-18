@@ -14,6 +14,7 @@ import {
   estimateTokens,
   logInjection,
 } from "../hooks.ts";
+import { dropPrivate } from "./private-filter.ts";
 
 // =============================================================================
 // Config
@@ -136,7 +137,7 @@ function findReviewDue(
       LIMIT ?
     `).all(nowStr, MAX_STALE_NOTES) as { collection: string; path: string; title: string; review_by: string }[];
 
-    return rows.map(r => ({
+    return dropPrivate(rows).map(r => ({
       title: r.title,
       path: `${r.collection}/${r.path}`,
       reason: `review due ${r.review_by.slice(0, 10)}`,
@@ -153,7 +154,7 @@ function findStaleByAge(
   const cutoff = new Date(now);
   cutoff.setDate(cutoff.getDate() - STALE_DAYS);
 
-  const stale = store.getStaleDocuments(cutoff.toISOString());
+  const stale = dropPrivate(store.getStaleDocuments(cutoff.toISOString()));
 
   return stale.slice(0, MAX_STALE_NOTES).map(d => ({
     title: d.title,

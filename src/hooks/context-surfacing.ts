@@ -38,6 +38,7 @@ import {
   buildVaultFactsBlock,
   type VaultFactsTriple,
 } from "../vault-facts.ts";
+import { dropPrivate } from "./private-filter.ts";
 
 // =============================================================================
 // Config
@@ -286,6 +287,9 @@ export async function contextSurfacing(
     }
   }
 
+  // Before the empty check and before the deep path, which sends bodies to a reranker.
+  results = dropPrivate(results);
+
   if (results.length === 0) { logEmptyTurn(store, input, prompt); return makeEmptyOutput("context-surfacing"); }
 
   // Budget-aware deep escalation (deep profile only):
@@ -328,7 +332,7 @@ export async function contextSurfacing(
               } catch (e) { warnOnceOnVectorModelMismatch(e); /* vector leg non-fatal (timed out or errored) */ }
               finally { if (deepTimer) clearTimeout(deepTimer); }  // don't let a pending timer keep the hook process alive
             }
-            for (const r of hits) {
+            for (const r of dropPrivate(hits)) {
               if (!seen.has(r.filepath)) {
                 seen.add(r.filepath);
                 results.push(r);

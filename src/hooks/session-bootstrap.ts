@@ -21,6 +21,7 @@ import {
 import { sanitizeSnippet } from "../promptguard.ts";
 import { getProfile } from "../profile.ts";
 import { hostname } from "os";
+import { dropPrivate, isPrivateDocument } from "./private-filter.ts";
 
 // =============================================================================
 // Config
@@ -166,7 +167,7 @@ function getLatestHandoff(
   const withHandoff = sessions.find(s => s.handoffPath);
   if (!withHandoff?.handoffPath) {
     // Fall back: get most recent handoff-type document
-    const handoffs = store.getDocumentsByType("handoff", 1);
+    const handoffs = dropPrivate(store.getDocumentsByType("handoff", 1));
     if (handoffs.length === 0) return null;
 
     const doc = handoffs[0]!;
@@ -184,7 +185,7 @@ function getLatestHandoff(
     const collection = parts[0]!;
     const path = parts.slice(1).join("/");
     const docInfo = store.findActiveDocument(collection, path);
-    if (docInfo) {
+    if (docInfo && !isPrivateDocument({ collection, path })) {
       const body = store.getDocumentBody({ filepath: handoffPath, displayPath: handoffPath } as any);
       if (body) {
         const text = formatHandoff(docInfo.title, body, maxTokens);
@@ -262,10 +263,10 @@ function getCurrentFocus(
 
   // Gather recent decisions, preferences, active problems, and deductive insights.
   // §51.1 D13: content-currency caller — order, cutoffs, rank, and display on effectiveAt.
-  const decisions = store.getDocumentsByType("decision", 10, { orderBy: "effective" });
-  const preferences = store.getDocumentsByType("preference", 5, { orderBy: "effective" });
-  const problems = store.getDocumentsByType("problem", 5, { orderBy: "effective" });
-  const deductions = store.getDocumentsByType("deductive", 5, { orderBy: "effective" });
+  const decisions = dropPrivate(store.getDocumentsByType("decision", 10, { orderBy: "effective" }));
+  const preferences = dropPrivate(store.getDocumentsByType("preference", 5, { orderBy: "effective" }));
+  const problems = dropPrivate(store.getDocumentsByType("problem", 5, { orderBy: "effective" }));
+  const deductions = dropPrivate(store.getDocumentsByType("deductive", 5, { orderBy: "effective" }));
 
   // Rank by: pinned first, then recency, then access_count
   const now = Date.now();
@@ -366,7 +367,7 @@ function getStaleNotes(
 ): { text: string; paths: string[] } | null {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - STALE_LOOKBACK_DAYS);
-  const stale = store.getStaleDocuments(cutoff.toISOString());
+  const stale = dropPrivate(store.getStaleDocuments(cutoff.toISOString()));
 
   if (stale.length === 0) return null;
 

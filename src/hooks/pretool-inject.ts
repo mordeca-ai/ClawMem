@@ -15,6 +15,7 @@ import {
   makeEmptyOutput,
   estimateTokens,
 } from "../hooks.ts";
+import { dropPrivate } from "./private-filter.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -43,7 +44,7 @@ export async function pretoolInject(
   // Search vault for context about this specific file
   let results;
   try {
-    results = store.searchFTS(filePath, MAX_RESULTS);
+    results = dropPrivate(store.searchFTS(filePath, MAX_RESULTS));
   } catch {
     return makeEmptyOutput("pretool-inject");
   }

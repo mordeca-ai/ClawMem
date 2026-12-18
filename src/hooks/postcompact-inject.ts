@@ -19,6 +19,7 @@ import {
 import type { Store } from "../store.ts";
 import { extractSnippet } from "../store.ts";
 import { sanitizeSnippet } from "../promptguard.ts";
+import { dropPrivate } from "./private-filter.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -96,7 +97,7 @@ export async function postcompactInject(
       const cutoff = new Date();
       cutoff.setDate(cutoff.getDate() - 7);
       // §51.1 D13: content-currency caller — order, cutoff, and display on effectiveAt
-      const recentDocs = store.getDocumentsByType("decision", 5, { orderBy: "effective" });
+      const recentDocs = dropPrivate(store.getDocumentsByType("decision", 5, { orderBy: "effective" }));
 
       const recentDecisions = recentDocs.filter(
         (d) => d.effectiveAt && d.effectiveAt >= cutoff.toISOString()
@@ -129,7 +130,7 @@ export async function postcompactInject(
     try {
       const cutoff = new Date();
       cutoff.setDate(cutoff.getDate() - 7);
-      const recentAnti = store.getDocumentsByType("antipattern", 3, { orderBy: "effective" });
+      const recentAnti = dropPrivate(store.getDocumentsByType("antipattern", 3, { orderBy: "effective" }));
       const filteredAnti = recentAnti.filter(
         (d) => d.effectiveAt && d.effectiveAt >= cutoff.toISOString()
       );
@@ -167,7 +168,7 @@ export async function postcompactInject(
         if (requestMatch?.[1]) {
           const query = requestMatch[1].trim().slice(0, 200);
           if (query.length > 10) {
-            const results = store.searchFTS(query, 3);
+            const results = dropPrivate(store.searchFTS(query, 3));
             if (results.length > 0) {
               const contextLines: string[] = ["## Relevant Vault Context", ""];
               let budgetLeft = VAULT_CONTEXT_BUDGET;
