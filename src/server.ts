@@ -97,12 +97,10 @@ export const QUERY_MAX_CHARS = 32_000;
 // Auth
 // =============================================================================
 
-const API_TOKEN = process.env.CLAWMEM_API_TOKEN || null;
-
-function checkAuth(req: Request): Response | null {
-  if (!API_TOKEN) return null; // No token configured — open access
+function checkAuth(req: Request, token: string | null): Response | null {
+  if (!token) return null; // No token configured — open access
   const auth = req.headers.get("authorization");
-  if (!auth || auth !== `Bearer ${API_TOKEN}`) {
+  if (!auth || auth !== `Bearer ${token}`) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
   return null;
@@ -821,58 +819,60 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
 // Router
 // =============================================================================
 
-type Route = {
+export type Route = {
   method: string;
+  /** The route as the docs spell it, e.g. `/documents/:docid`; CLAWMEM_SERVE_ROUTES names it so. */
+  path: string;
   pattern: RegExp;
   handler: RouteHandler;
 };
 
-const routes: Route[] = [
+export const routes: Route[] = [
   // Health & Stats
-  { method: "GET",  pattern: /^\/health$/,                 handler: handleHealth },
-  { method: "GET",  pattern: /^\/stats$/,                  handler: handleStats },
+  { method: "GET", path: "/health",                    pattern: /^\/health$/,                 handler: handleHealth },
+  { method: "GET", path: "/stats",                     pattern: /^\/stats$/,                  handler: handleStats },
 
   // Search & Retrieve
-  { method: "POST", pattern: /^\/search$/,                 handler: handleSearch },
-  { method: "POST", pattern: /^\/retrieve$/,               handler: handleRetrieve },
+  { method: "POST", path: "/search",                    pattern: /^\/search$/,                 handler: handleSearch },
+  { method: "POST", path: "/retrieve",                  pattern: /^\/retrieve$/,               handler: handleRetrieve },
 
   // Documents
-  { method: "GET",  pattern: /^\/documents$/,              handler: handleGetDocuments },
-  { method: "GET",  pattern: /^\/documents\/([^/]+)$/,     handler: handleGetDocument },
+  { method: "GET", path: "/documents",                 pattern: /^\/documents$/,              handler: handleGetDocuments },
+  { method: "GET", path: "/documents/:docid",          pattern: /^\/documents\/([^/]+)$/,     handler: handleGetDocument },
 
   // Timeline
-  { method: "GET",  pattern: /^\/timeline\/([^/]+)$/,      handler: handleTimeline },
+  { method: "GET", path: "/timeline/:docid",           pattern: /^\/timeline\/([^/]+)$/,      handler: handleTimeline },
 
   // Sessions
-  { method: "GET",  pattern: /^\/sessions$/,               handler: handleSessions },
+  { method: "GET", path: "/sessions",                  pattern: /^\/sessions$/,               handler: handleSessions },
 
   // Collections
-  { method: "GET",  pattern: /^\/collections$/,            handler: handleCollections },
+  { method: "GET", path: "/collections",               pattern: /^\/collections$/,            handler: handleCollections },
 
   // Profile
-  { method: "GET",  pattern: /^\/profile$/,                handler: handleProfile },
+  { method: "GET", path: "/profile",                   pattern: /^\/profile$/,                handler: handleProfile },
 
   // Graph
-  { method: "GET",  pattern: /^\/graph\/causal\/([^/]+)$/, handler: handleCausalLinks },
-  { method: "GET",  pattern: /^\/graph\/similar\/([^/]+)$/,handler: handleSimilar },
-  { method: "GET",  pattern: /^\/graph\/evolution\/([^/]+)$/,handler: handleEvolution },
+  { method: "GET", path: "/graph/causal/:docid",       pattern: /^\/graph\/causal\/([^/]+)$/, handler: handleCausalLinks },
+  { method: "GET", path: "/graph/similar/:docid",      pattern: /^\/graph\/similar\/([^/]+)$/,handler: handleSimilar },
+  { method: "GET", path: "/graph/evolution/:docid",    pattern: /^\/graph\/evolution\/([^/]+)$/,handler: handleEvolution },
 
   // Lifecycle
-  { method: "GET",  pattern: /^\/lifecycle\/status$/,      handler: handleLifecycleStatus },
-  { method: "POST", pattern: /^\/lifecycle\/sweep$/,       handler: handleLifecycleSweep },
-  { method: "POST", pattern: /^\/lifecycle\/restore$/,     handler: handleLifecycleRestore },
+  { method: "GET", path: "/lifecycle/status",          pattern: /^\/lifecycle\/status$/,      handler: handleLifecycleStatus },
+  { method: "POST", path: "/lifecycle/sweep",           pattern: /^\/lifecycle\/sweep$/,       handler: handleLifecycleSweep },
+  { method: "POST", path: "/lifecycle/restore",         pattern: /^\/lifecycle\/restore$/,     handler: handleLifecycleRestore },
 
   // Document mutations
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/pin$/,    handler: handlePin },
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/snooze$/, handler: handleSnooze },
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/forget$/, handler: handleForget },
+  { method: "POST", path: "/documents/:docid/pin",      pattern: /^\/documents\/([^/]+)\/pin$/,    handler: handlePin },
+  { method: "POST", path: "/documents/:docid/snooze",   pattern: /^\/documents\/([^/]+)\/snooze$/, handler: handleSnooze },
+  { method: "POST", path: "/documents/:docid/forget",   pattern: /^\/documents\/([^/]+)\/forget$/, handler: handleForget },
 
   // Maintenance
-  { method: "POST", pattern: /^\/reindex$/,                handler: handleReindex },
-  { method: "POST", pattern: /^\/graphs\/build$/,          handler: handleBuildGraphs },
+  { method: "POST", path: "/reindex",                   pattern: /^\/reindex$/,                handler: handleReindex },
+  { method: "POST", path: "/graphs/build",              pattern: /^\/graphs\/build$/,          handler: handleBuildGraphs },
 
   // Export
-  { method: "GET",  pattern: /^\/export$/,                 handler: handleExport },
+  { method: "GET", path: "/export",                    pattern: /^\/export$/,                 handler: handleExport },
 ];
 
 function matchRoute(method: string, pathname: string): RouteHandler | null {
@@ -889,6 +889,9 @@ function matchRoute(method: string, pathname: string): RouteHandler | null {
 // =============================================================================
 
 export function startServer(store: Store, port: number = 7438, host: string = "127.0.0.1", queryHandler?: QueryHandler) {
+  // Read once, when the server starts.
+  const apiToken = process.env.CLAWMEM_API_TOKEN || null;
+
   return Bun.serve({
     port,
     hostname: host,
@@ -910,7 +913,7 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
       }
 
       // Auth check
-      const authError = checkAuth(req);
+      const authError = checkAuth(req, apiToken);
       if (authError) return authError;
 
       // The full CLI query pipeline is supplied only by `clawmem serve`. Direct users of
