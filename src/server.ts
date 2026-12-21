@@ -8,6 +8,7 @@
  *   clawmem serve [--port 7438] [--host 127.0.0.1]
  *
  * All endpoints require Bearer token auth when CLAWMEM_API_TOKEN is set.
+ * CLAWMEM_SERVE_ROUTES limits which routes answer (see parseServeRoutes).
  */
 
 import type { Server } from "bun";
@@ -875,13 +876,42 @@ export const routes: Route[] = [
   { method: "GET", path: "/export",                    pattern: /^\/export$/,                 handler: handleExport },
 ];
 
-function matchRoute(method: string, pathname: string): RouteHandler | null {
+function matchRoute(method: string, pathname: string): Route | null {
   for (const route of routes) {
     if (route.method === method && route.pattern.test(pathname)) {
-      return route.handler;
+      return route;
     }
   }
   return null;
+}
+
+// =============================================================================
+// Route limit (CLAWMEM_SERVE_ROUTES)
+// =============================================================================
+
+export const SERVE_ROUTES_ENV = "CLAWMEM_SERVE_ROUTES";
+/** POST /query is answered ahead of the table (it needs the CLI pipeline), so it is named here. */
+const QUERY_ROUTE = "POST /query";
+
+const routeName = (route: Route): string => `${route.method} ${route.path}`;
+
+/**
+ * The routes the setting opens, by name: null when it is unset, which opens all of them.
+ * Throws on an empty value or an entry that is not a known route, so a typo stops the start
+ * instead of opening or closing something the operator did not mean.
+ */
+export function parseServeRoutes(raw: string | undefined): ReadonlySet<string> | null {
+  if (raw === undefined) return null;
+  const known = [QUERY_ROUTE, ...routes.map(routeName)];
+  const entries = raw.split(",").map(entry => entry.trim());
+  const bad = entries.filter(entry => !known.includes(entry));
+  if (bad.length > 0) {
+    const problem = raw.trim() === ""
+      ? "is set but empty"
+      : `has unknown route(s): ${bad.map(entry => JSON.stringify(entry)).join(", ")}`;
+    throw new Error(`${SERVE_ROUTES_ENV} ${problem}. Unset it to open every route, or list some of: ${known.join(", ")}`);
+  }
+  return new Set(entries);
 }
 
 // =============================================================================
@@ -889,8 +919,9 @@ function matchRoute(method: string, pathname: string): RouteHandler | null {
 // =============================================================================
 
 export function startServer(store: Store, port: number = 7438, host: string = "127.0.0.1", queryHandler?: QueryHandler) {
-  // Read once, when the server starts.
+  // Both read once, when the server starts. A bad route setting throws before the port opens.
   const apiToken = process.env.CLAWMEM_API_TOKEN || null;
+  const openRoutes = parseServeRoutes(process.env.CLAWMEM_SERVE_ROUTES);
 
   return Bun.serve({
     port,
@@ -916,9 +947,23 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
       const authError = checkAuth(req, apiToken);
       if (authError) return authError;
 
+      // Route limit: the one check, ahead of every handler. What is open is what is listed, so a
+      // route added later (in the table or below) stays closed until the setting names it. The
+      // body of a refused request is never read.
+      const isQuery = req.method === "POST" && url.pathname === "/query";
+      const route = matchRoute(req.method, url.pathname);
+      if (openRoutes) {
+        const name = isQuery ? QUERY_ROUTE : route && routeName(route);
+        if (!name || !openRoutes.has(name)) {
+          // The log names the route, never the caller's path text.
+          console.error(`[clawmem-server] ${name ?? `${req.method} (unknown path)`} refused (403): closed by ${SERVE_ROUTES_ENV}`);
+          return jsonError(`Forbidden: this route is closed by ${SERVE_ROUTES_ENV}`, 403);
+        }
+      }
+
       // The full CLI query pipeline is supplied only by `clawmem serve`. Direct users of
       // startServer retain the existing REST surface without a misleading hybrid alias.
-      if (req.method === "POST" && url.pathname === "/query" && queryHandler) {
+      if (isQuery && queryHandler) {
         const body = await parseBody<{ query?: unknown; collection?: unknown; limit?: unknown; session_id?: unknown }>(req);
         // `collection` and `session_id` are OPTIONAL (absent => unscoped / no session), but
         // when present they must be a bare name: the same charset guard for both.
@@ -949,14 +994,12 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
         }
       }
 
-      // Route matching
-      const handler = matchRoute(req.method, url.pathname);
-      if (!handler) {
+      if (!route) {
         return jsonError(`Not found: ${req.method} ${url.pathname}`, 404);
       }
 
       try {
-        return await handler(req, url, store);
+        return await route.handler(req, url, store);
       } catch (err: any) {
         console.error(`[clawmem-server] ${req.method} ${url.pathname} error:`, err);
         return jsonError(`Internal error: ${err.message}`, 500);

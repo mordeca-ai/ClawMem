@@ -83,19 +83,20 @@ type Rig = {
 };
 
 /** A server with `setting`, every table handler (and the query handler) replaced by a recorder. */
-function rig(setting: string | undefined, token: string | undefined = TOKEN, extra: Route[] = []): Rig {
+/** `token` is what the server is configured with; null starts it with none. */
+function rig(setting: string | undefined, token: string | null = TOKEN): Rig {
   const ran: string[] = [];
   const answer = (name: string) => {
     ran.push(name);
     return new Response(JSON.stringify({ ran: name }), { headers: { "Content-Type": "application/json" } });
   };
   const originals = routes.map(r => [r, r.handler] as const);
-  for (const r of [...routes, ...extra]) r.handler = () => answer(`${r.method} ${r.path}`);
+  for (const r of routes) r.handler = () => answer(`${r.method} ${r.path}`);
   const queryHandler: QueryHandler = async () => {
     ran.push("POST /query");
     return [];
   };
-  const server = withEnv({ [SETTING]: setting, CLAWMEM_API_TOKEN: token }, () =>
+  const server = withEnv({ [SETTING]: setting, CLAWMEM_API_TOKEN: token ?? undefined }, () =>
     startServer(store, 0, "127.0.0.1", queryHandler));
   return {
     ran,
@@ -160,11 +161,13 @@ describe("a closed route", () => {
   );
 
   test("is 403 also when no token is set", async () => {
-    const r = rig(DEPLOYED, undefined);
+    const r = rig(DEPLOYED, null);
     try {
       await expectClosed(await r.send("GET", "/export"));
       await expectClosed(await r.send("POST", `/documents/${docid}/pin`));
       expect(r.ran).toEqual([]);
+      // Listed routes answer without a token, as they did before.
+      expect((await r.send("GET", "/health")).status).toBe(200);
     } finally {
       r.stop();
     }

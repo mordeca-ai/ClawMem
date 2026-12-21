@@ -104,6 +104,7 @@ ClawMem's mutation contract.
 | Variable | Default | Effect |
 |---|---|---|
 | `CLAWMEM_API_TOKEN` | (none) | When set, `clawmem serve` requires `Authorization: Bearer <token>` on all requests. Unset → open (localhost-only by default). |
+| `CLAWMEM_SERVE_ROUTES` | (none) | Comma-separated allowlist of the routes `clawmem serve` answers, for example `POST /query,GET /health`. Unset → every route. Set → any other request gets `403`. An empty value or an unknown route stops the start. See [route limit](rest-api.md#route-limit). |
 | `CLAWMEM_SERVE_PORT` | `7438` | REST API port read by the **Hermes plugin** (to launch/connect to `clawmem serve`). Manual `clawmem serve` takes `--port` instead — it does not read this env var. |
 | `CLAWMEM_SERVE_MODE` | `external` | Hermes plugin serve mode: `external` (you run `clawmem serve`) or `managed` (the plugin starts/stops `serve`). |
 | `CLAWMEM_BIN` | (auto-detect on PATH) | Path to the `clawmem` binary, for the Hermes plugin when it is not on `PATH`. |
