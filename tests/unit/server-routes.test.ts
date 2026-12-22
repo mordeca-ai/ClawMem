@@ -7,6 +7,7 @@
 
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "fs";
+import { connect } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 import { createStore, type Store } from "../../src/store.ts";
@@ -355,6 +356,38 @@ describe("a bad or empty setting", () => {
       expect(server).toBeUndefined();
     } finally {
       server?.stop(true);
+    }
+  });
+});
+
+/** One request as raw text, for paths and headers that fetch() would refuse or rewrite. */
+function raw(port: number, head: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let reply = "";
+    const socket = connect(port, "127.0.0.1", () => socket.write(`${head}\r\nConnection: close\r\n\r\n`));
+    socket.on("data", chunk => { reply += chunk.toString("latin1"); });
+    socket.on("end", () => resolve(reply));
+    socket.on("error", reject);
+  });
+}
+
+describe("what Bun would answer by itself in development mode", () => {
+  test.each([["production"], [undefined]])("NODE_ENV=%p: /bun:info and the error page stay closed", async (mode) => {
+    const server = withEnv(
+      { NODE_ENV: mode, CLAWMEM_API_TOKEN: TOKEN, [SETTING]: DEPLOYED },
+      () => startServer(store, 0),
+    );
+    try {
+      const port = server.port as number;
+      const info = await raw(port, "GET /bun:info HTTP/1.1\r\nHost: localhost");
+      expect(info).toStartWith("HTTP/1.1 401");
+      const broken = await raw(port, "GET /export HTTP/1.1\r\nHost: bad host^");
+      expect(broken).toStartWith("HTTP/1.1 400");
+      expect(broken).not.toContain("server.ts");
+      expect(broken).not.toContain(PLANTED);
+      expect(broken.length).toBeLessThan(1000);
+    } finally {
+      server.stop(true);
     }
   });
 });

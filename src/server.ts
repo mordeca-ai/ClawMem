@@ -926,9 +926,14 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
   return Bun.serve({
     port,
     hostname: host,
+    // Bun's development mode answers GET /bun:info itself, before the checks below, and shows source
+    // lines and file paths on an error. It is the default unless NODE_ENV is "production".
+    development: false,
     async fetch(req) {
       const arrivedAt = performance.now();
-      const url = new URL(req.url);
+      // A malformed Host header leaves a URL that does not parse. No handler can use it.
+      const url = URL.parse(req.url);
+      if (!url) return jsonError("Bad request", 400);
 
       // CORS preflight
       if (req.method === "OPTIONS") {
