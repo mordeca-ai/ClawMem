@@ -8,6 +8,7 @@
  *   clawmem serve [--port 7438] [--host 127.0.0.1]
  *
  * All endpoints require Bearer token auth when CLAWMEM_API_TOKEN is set.
+ * CLAWMEM_SERVE_ROUTES limits which routes answer (see parseServeRoutes).
  */
 
 import type { Server } from "bun";
@@ -97,12 +98,10 @@ export const QUERY_MAX_CHARS = 32_000;
 // Auth
 // =============================================================================
 
-const API_TOKEN = process.env.CLAWMEM_API_TOKEN || null;
-
-function checkAuth(req: Request): Response | null {
-  if (!API_TOKEN) return null; // No token configured — open access
+function checkAuth(req: Request, token: string | null): Response | null {
+  if (!token) return null; // No token configured — open access
   const auth = req.headers.get("authorization");
-  if (!auth || auth !== `Bearer ${API_TOKEN}`) {
+  if (!auth || auth !== `Bearer ${token}`) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
   return null;
@@ -821,67 +820,98 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
 // Router
 // =============================================================================
 
-type Route = {
+export type Route = {
   method: string;
+  /** The route as the docs spell it, e.g. `/documents/:docid`; CLAWMEM_SERVE_ROUTES names it so. */
+  path: string;
   pattern: RegExp;
   handler: RouteHandler;
 };
 
-const routes: Route[] = [
+export const routes: Route[] = [
   // Health & Stats
-  { method: "GET",  pattern: /^\/health$/,                 handler: handleHealth },
-  { method: "GET",  pattern: /^\/stats$/,                  handler: handleStats },
+  { method: "GET", path: "/health",                    pattern: /^\/health$/,                 handler: handleHealth },
+  { method: "GET", path: "/stats",                     pattern: /^\/stats$/,                  handler: handleStats },
 
   // Search & Retrieve
-  { method: "POST", pattern: /^\/search$/,                 handler: handleSearch },
-  { method: "POST", pattern: /^\/retrieve$/,               handler: handleRetrieve },
+  { method: "POST", path: "/search",                    pattern: /^\/search$/,                 handler: handleSearch },
+  { method: "POST", path: "/retrieve",                  pattern: /^\/retrieve$/,               handler: handleRetrieve },
 
   // Documents
-  { method: "GET",  pattern: /^\/documents$/,              handler: handleGetDocuments },
-  { method: "GET",  pattern: /^\/documents\/([^/]+)$/,     handler: handleGetDocument },
+  { method: "GET", path: "/documents",                 pattern: /^\/documents$/,              handler: handleGetDocuments },
+  { method: "GET", path: "/documents/:docid",          pattern: /^\/documents\/([^/]+)$/,     handler: handleGetDocument },
 
   // Timeline
-  { method: "GET",  pattern: /^\/timeline\/([^/]+)$/,      handler: handleTimeline },
+  { method: "GET", path: "/timeline/:docid",           pattern: /^\/timeline\/([^/]+)$/,      handler: handleTimeline },
 
   // Sessions
-  { method: "GET",  pattern: /^\/sessions$/,               handler: handleSessions },
+  { method: "GET", path: "/sessions",                  pattern: /^\/sessions$/,               handler: handleSessions },
 
   // Collections
-  { method: "GET",  pattern: /^\/collections$/,            handler: handleCollections },
+  { method: "GET", path: "/collections",               pattern: /^\/collections$/,            handler: handleCollections },
 
   // Profile
-  { method: "GET",  pattern: /^\/profile$/,                handler: handleProfile },
+  { method: "GET", path: "/profile",                   pattern: /^\/profile$/,                handler: handleProfile },
 
   // Graph
-  { method: "GET",  pattern: /^\/graph\/causal\/([^/]+)$/, handler: handleCausalLinks },
-  { method: "GET",  pattern: /^\/graph\/similar\/([^/]+)$/,handler: handleSimilar },
-  { method: "GET",  pattern: /^\/graph\/evolution\/([^/]+)$/,handler: handleEvolution },
+  { method: "GET", path: "/graph/causal/:docid",       pattern: /^\/graph\/causal\/([^/]+)$/, handler: handleCausalLinks },
+  { method: "GET", path: "/graph/similar/:docid",      pattern: /^\/graph\/similar\/([^/]+)$/,handler: handleSimilar },
+  { method: "GET", path: "/graph/evolution/:docid",    pattern: /^\/graph\/evolution\/([^/]+)$/,handler: handleEvolution },
 
   // Lifecycle
-  { method: "GET",  pattern: /^\/lifecycle\/status$/,      handler: handleLifecycleStatus },
-  { method: "POST", pattern: /^\/lifecycle\/sweep$/,       handler: handleLifecycleSweep },
-  { method: "POST", pattern: /^\/lifecycle\/restore$/,     handler: handleLifecycleRestore },
+  { method: "GET", path: "/lifecycle/status",          pattern: /^\/lifecycle\/status$/,      handler: handleLifecycleStatus },
+  { method: "POST", path: "/lifecycle/sweep",           pattern: /^\/lifecycle\/sweep$/,       handler: handleLifecycleSweep },
+  { method: "POST", path: "/lifecycle/restore",         pattern: /^\/lifecycle\/restore$/,     handler: handleLifecycleRestore },
 
   // Document mutations
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/pin$/,    handler: handlePin },
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/snooze$/, handler: handleSnooze },
-  { method: "POST", pattern: /^\/documents\/([^/]+)\/forget$/, handler: handleForget },
+  { method: "POST", path: "/documents/:docid/pin",      pattern: /^\/documents\/([^/]+)\/pin$/,    handler: handlePin },
+  { method: "POST", path: "/documents/:docid/snooze",   pattern: /^\/documents\/([^/]+)\/snooze$/, handler: handleSnooze },
+  { method: "POST", path: "/documents/:docid/forget",   pattern: /^\/documents\/([^/]+)\/forget$/, handler: handleForget },
 
   // Maintenance
-  { method: "POST", pattern: /^\/reindex$/,                handler: handleReindex },
-  { method: "POST", pattern: /^\/graphs\/build$/,          handler: handleBuildGraphs },
+  { method: "POST", path: "/reindex",                   pattern: /^\/reindex$/,                handler: handleReindex },
+  { method: "POST", path: "/graphs/build",              pattern: /^\/graphs\/build$/,          handler: handleBuildGraphs },
 
   // Export
-  { method: "GET",  pattern: /^\/export$/,                 handler: handleExport },
+  { method: "GET", path: "/export",                    pattern: /^\/export$/,                 handler: handleExport },
 ];
 
-function matchRoute(method: string, pathname: string): RouteHandler | null {
+function matchRoute(method: string, pathname: string): Route | null {
   for (const route of routes) {
     if (route.method === method && route.pattern.test(pathname)) {
-      return route.handler;
+      return route;
     }
   }
   return null;
+}
+
+// =============================================================================
+// Route limit (CLAWMEM_SERVE_ROUTES)
+// =============================================================================
+
+export const SERVE_ROUTES_ENV = "CLAWMEM_SERVE_ROUTES";
+/** POST /query is answered ahead of the table (it needs the CLI pipeline), so it is named here. */
+const QUERY_ROUTE = "POST /query";
+
+const routeName = (route: Route): string => `${route.method} ${route.path}`;
+
+/**
+ * The routes the setting opens, by name: null when it is unset, which opens all of them.
+ * Throws on an empty value or an entry that is not a known route, so a typo stops the start
+ * instead of opening or closing something the operator did not mean.
+ */
+export function parseServeRoutes(raw: string | undefined): ReadonlySet<string> | null {
+  if (raw === undefined) return null;
+  const known = [QUERY_ROUTE, ...routes.map(routeName)];
+  const entries = raw.split(",").map(entry => entry.trim());
+  const bad = entries.filter(entry => !known.includes(entry));
+  if (bad.length > 0) {
+    const problem = raw.trim() === ""
+      ? "is set but empty"
+      : `has unknown route(s): ${bad.map(entry => JSON.stringify(entry)).join(", ")}`;
+    throw new Error(`${SERVE_ROUTES_ENV} ${problem}. Unset it to open every route, or list some of: ${known.join(", ")}`);
+  }
+  return new Set(entries);
 }
 
 // =============================================================================
@@ -889,12 +919,21 @@ function matchRoute(method: string, pathname: string): RouteHandler | null {
 // =============================================================================
 
 export function startServer(store: Store, port: number = 7438, host: string = "127.0.0.1", queryHandler?: QueryHandler) {
+  // Both read once, when the server starts. A bad route setting throws before the port opens.
+  const apiToken = process.env.CLAWMEM_API_TOKEN || null;
+  const openRoutes = parseServeRoutes(process.env.CLAWMEM_SERVE_ROUTES);
+
   return Bun.serve({
     port,
     hostname: host,
+    // Bun's development mode answers GET /bun:info itself, before the checks below, and shows source
+    // lines and file paths on an error. It is the default unless NODE_ENV is "production".
+    development: false,
     async fetch(req) {
       const arrivedAt = performance.now();
-      const url = new URL(req.url);
+      // A malformed Host header leaves a URL that does not parse. No handler can use it.
+      const url = URL.parse(req.url);
+      if (!url) return jsonError("Bad request", 400);
 
       // CORS preflight
       if (req.method === "OPTIONS") {
@@ -910,12 +949,26 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
       }
 
       // Auth check
-      const authError = checkAuth(req);
+      const authError = checkAuth(req, apiToken);
       if (authError) return authError;
+
+      // Route limit: the one check, ahead of every handler. What is open is what is listed, so a
+      // route added later (in the table or below) stays closed until the setting names it. The
+      // body of a refused request is never read.
+      const isQuery = req.method === "POST" && url.pathname === "/query";
+      const route = matchRoute(req.method, url.pathname);
+      if (openRoutes) {
+        const name = isQuery ? QUERY_ROUTE : route && routeName(route);
+        if (!name || !openRoutes.has(name)) {
+          // The log names the route, never the caller's path text.
+          console.error(`[clawmem-server] ${name ?? `${req.method} (unknown path)`} refused (403): closed by ${SERVE_ROUTES_ENV}`);
+          return jsonError(`Forbidden: this route is closed by ${SERVE_ROUTES_ENV}`, 403);
+        }
+      }
 
       // The full CLI query pipeline is supplied only by `clawmem serve`. Direct users of
       // startServer retain the existing REST surface without a misleading hybrid alias.
-      if (req.method === "POST" && url.pathname === "/query" && queryHandler) {
+      if (isQuery && queryHandler) {
         const body = await parseBody<{ query?: unknown; collection?: unknown; limit?: unknown; session_id?: unknown }>(req);
         // `collection` and `session_id` are OPTIONAL (absent => unscoped / no session), but
         // when present they must be a bare name: the same charset guard for both.
@@ -946,14 +999,12 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
         }
       }
 
-      // Route matching
-      const handler = matchRoute(req.method, url.pathname);
-      if (!handler) {
+      if (!route) {
         return jsonError(`Not found: ${req.method} ${url.pathname}`, 404);
       }
 
       try {
-        return await handler(req, url, store);
+        return await route.handler(req, url, store);
       } catch (err: any) {
         console.error(`[clawmem-server] ${req.method} ${url.pathname} error:`, err);
         return jsonError(`Internal error: ${err.message}`, 500);

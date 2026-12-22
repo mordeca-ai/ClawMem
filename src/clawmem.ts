@@ -2481,8 +2481,15 @@ async function cmdMcp() {
 async function cmdServe(args: string[]) {
   const port = parseInt(args.find((_, i, a) => a[i - 1] === "--port") || "7438", 10);
   const host = args.find((_, i, a) => a[i - 1] === "--host") || "127.0.0.1";
+  const { startServer, QueryRequestError, parseServeRoutes } = await import("./server.ts");
+  // CLAWMEM_SERVE_ROUTES is checked before the store is opened and any worker is started.
+  let openRoutes: ReadonlySet<string> | null = null;
+  try {
+    openRoutes = parseServeRoutes(process.env.CLAWMEM_SERVE_ROUTES);
+  } catch (err) {
+    die((err as Error).message);
+  }
   const s = getStore();
-  const { startServer, QueryRequestError } = await import("./server.ts");
   if (queryBudgetMs() > 0) getFtsLegs().keepWarm(getDefaultDbPath()); // vn4rz.135: FTS worker up before the first request
   if (vecDeadlineMs() > 0 || queryBudgetMs() > 0) {
     // vn4rz.131: this process owns the deadline's worker pool, so the first query finds it warm.
@@ -2581,6 +2588,7 @@ async function cmdServe(args: string[]) {
   // server.port, not the flag: `--port 0` binds an ephemeral port and this line names it.
   console.log(`ClawMem HTTP server listening on http://${host}:${server.port}`);
   console.log(`Token auth: ${process.env.CLAWMEM_API_TOKEN ? "enabled" : "disabled (set CLAWMEM_API_TOKEN)"}`);
+  console.log(`Open routes: ${openRoutes ? [...openRoutes].join(", ") : "all"}`);
   console.log(`Press Ctrl+C to stop.`);
   // Keep alive
   await new Promise(() => {});

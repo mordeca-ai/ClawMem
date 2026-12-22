@@ -217,6 +217,8 @@ clawmem serve --port 8080                # Custom port
 clawmem serve --host 0.0.0.0             # Listen on all interfaces
 ```
 
+Two environment variables restrict the server. `CLAWMEM_API_TOKEN` requires a bearer token. `CLAWMEM_SERVE_ROUTES` lists the only routes that answer, for example `POST /query,GET /health` ([route limit](rest-api.md#route-limit)).
+
 ## Hook execution (internal)
 
 ```bash
@@ -406,6 +408,7 @@ The session ID is resolved from `--session-id <id>`, then `CLAUDE_CODE_SESSION_I
 | `CLAWMEM_PROFILE` | `balanced` | Performance profile: `speed` (BM25 only), `balanced` (BM25+vector), `deep` (BM25+vector+expansion+reranking) |
 | `CLAWMEM_VAULTS` | — | JSON map of vault name to SQLite path |
 | `CLAWMEM_API_TOKEN` | — | Bearer token for REST API auth |
+| `CLAWMEM_SERVE_ROUTES` | — | Allowlist of the routes `clawmem serve` answers, e.g. `POST /query,GET /health`. Unset → all |
 | `CLAWMEM_ENABLE_AMEM` | enabled | A-MEM note construction during indexing |
 | `CLAWMEM_ENABLE_CONSOLIDATION` | disabled | Background consolidation worker (light lane, 5-min interval). **v0.8.2:** every tick wraps in a `worker_leases` row (`light-consolidation` key) so dual-host (`clawmem watch` + `clawmem mcp`) is safe. Hosted by either `cmdWatch` (canonical, long-lived) or `cmdMcp` (per-session fallback). |
 | `CLAWMEM_CONSOLIDATION_INTERVAL` | `300000` | Light-lane worker interval in ms |
