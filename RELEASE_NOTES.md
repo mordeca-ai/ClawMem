@@ -4,6 +4,18 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.99 — CLAWMEM_SERVE_ROUTES limits the routes clawmem serve answers
+
+`CLAWMEM_SERVE_ROUTES=<METHOD /path, ...>` lists the routes that `clawmem serve` answers, for example `POST /query,GET /health`. Every other request gets 403, whatever its path or method, and its handler never runs. Without a valid token the answer stays 401. Leave the variable unset and every route answers as before. An empty value or an unknown route stops the start, so a typo cannot open or close something by accident. The start-up lines name the open routes.
+
+`CLAWMEM_API_TOKEN` is now read when the server starts, not when the module loads.
+
+- tests/unit/server-routes.test.ts builds its cases from the server's own route table: 128 pass. Before the check existed, 76 of them failed. With the check switched off, 63 fail.
+- The existing server tests pass unchanged.
+- Nothing answers ahead of the route check: Bun's development mode is off (it answered `GET /bun:info` by itself), and a malformed `Host` header gets 400.
+
+---
+
 ## v0.36.98 — CLAWMEM_QUERY_RERANK_CAP caps the candidates a query reranks
 
 `CLAWMEM_QUERY_RERANK_CAP=<n>` sets how many fused candidates the CLI `query` (and `clawmem serve`'s `POST /query`) sends to the reranker. The default stays 30, or `limit` when that is larger, and the cap never goes below `limit`. Each retrieval arm still fetches the same pool, so fusion ranks the same candidates. Use it where a caller keeps a few hits under a short time budget: rerank time grows with the number of candidates.
