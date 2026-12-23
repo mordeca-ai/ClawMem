@@ -4,6 +4,14 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.100 — a query can leave the reranker out
+
+`clawmem query --no-rerank` and `POST /query` with `"rerank": false` answer in fusion order (word search and vectors, RRF) and never call the reranker. Use it where the reranker's GPU must stay free, or where its answer would come too late. Without the option nothing changes. `rerank` must be a boolean: anything else gets 400. An older server ignores the field and reranks, so update the server before the callers.
+
+- tests/unit/query-rerank-off.test.ts runs the real CLI and the real `clawmem serve` against a fake reranker that turns the order round: 0 calls with the option, at least 1 without it.
+
+---
+
 ## v0.36.99 — CLAWMEM_SERVE_ROUTES limits the routes clawmem serve answers
 
 `CLAWMEM_SERVE_ROUTES=<METHOD /path, ...>` lists the routes that `clawmem serve` answers, for example `POST /query,GET /health`. Every other request gets 403, whatever its path or method, and its handler never runs. Without a valid token the answer stays 401. Leave the variable unset and every route answers as before. An empty value or an unknown route stops the start, so a typo cannot open or close something by accident. The start-up lines name the open routes.
