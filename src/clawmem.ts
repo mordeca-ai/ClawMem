@@ -1656,12 +1656,14 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       "min-score": { type: "string", default: "0" },
       // See cmdVsearch: opt-in only, default exit code unchanged.
       "fail-on-empty": { type: "boolean", default: false },
+      // Fusion order, no call to the reranker (vn4rz.37).
+      "no-rerank": { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
 
   const query = positionals.join(" ");
-  if (!query) die("Usage: clawmem query <query> [--fail-on-empty]");
+  if (!query) die("Usage: clawmem query <query> [--no-rerank] [--fail-on-empty]");
 
   // CLAWMEM_QUERY_TIMING=1 prints a per-stage breakdown to stderr (vn4rz.97); off by default.
   const timer = new QueryTimer(queryTimingEnabled());
@@ -2046,7 +2048,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
         throw e;
       }
     }),
-    { rerankCap: RERANK_CAP }
+    { rerankCap: RERANK_CAP, skipRerank: !!values["no-rerank"] }
   );
   endFuse();
   if (budget) {
@@ -2508,6 +2510,7 @@ async function cmdServe(args: string[]) {
     budget?: QueryBudget,
     outcome: QueryOutcome = {},
     arrivedAt?: number,
+    rerank: boolean = true,
   ) => {
     // master-harness-vn4rz.123: validate the scope HERE. cmdQuery reports an unknown
     // collection through die() -> process.exit(1), which is right for the CLI and fatal for
@@ -2533,6 +2536,7 @@ async function cmdServe(args: string[]) {
       // never a cmdQuery option.
       const args = ["-n", String(limit), "--json"];
       if (collection !== undefined) args.push("-c", collection);
+      if (!rerank) args.push("--no-rerank");
       const hits = await cmdQuery([...args, "--", query], false, outcome, budget, arrivedAt);
       return outcome.degraded ? { degraded: true as const, degraded_reason: outcome.degraded, hits } : hits;
     } finally {
@@ -2542,11 +2546,11 @@ async function cmdServe(args: string[]) {
       }
     }
   };
-  const queryHandler = (query: string, collection: string | undefined, limit: number, sessionId?: string, arrivedAt?: number) => {
+  const queryHandler = (query: string, collection: string | undefined, limit: number, sessionId?: string, arrivedAt?: number, rerank?: boolean) => {
     // vn4rz.134: the budget starts at arrival, before the queue wait below.
     const budget = QueryBudget.fromEnv(arrivedAt);
     if (!budget) {
-      const run = queryQueue.then(() => runQuery(query, collection, limit, sessionId, undefined, {}, arrivedAt));
+      const run = queryQueue.then(() => runQuery(query, collection, limit, sessionId, undefined, {}, arrivedAt, rerank));
       queryQueue = run.then(() => undefined, () => undefined);
       return run;
     }
@@ -2556,7 +2560,7 @@ async function cmdServe(args: string[]) {
     const { result, tail } = submitWithBudget<Budgeted>({
       budget,
       queue: queryQueue,
-      run: () => runQuery(query, collection, limit, sessionId, budget, outcome, arrivedAt),
+      run: () => runQuery(query, collection, limit, sessionId, budget, outcome, arrivedAt, rerank),
       grace: async () => {
         // The pipeline ran but a stage that cannot be cut holds it. This is the request's one
         // timing row: the pipeline's own emit is a no-op once this timer has emitted.
@@ -5336,7 +5340,7 @@ ${c.bold}Indexing:${c.reset}
 ${c.bold}Search:${c.reset}
   clawmem search <query> [-n N] [-c col[,col]]   BM25 keyword search
   clawmem vsearch <query> [-n N] [-c col[,col]] [--fail-on-empty]  Vector similarity
-  clawmem query <query> [-n N] [-c col[,col]] [--fail-on-empty]    Hybrid + rerank (best)
+  clawmem query <query> [-n N] [-c col[,col]] [--no-rerank] [--fail-on-empty]  Hybrid + rerank (best)
     -c/--collection fences retrieval to the named collection(s). Without it,
     a session focus (clawmem focus set <collection>) auto-scopes to that
     collection when the focus topic names one.
@@ -5404,6 +5408,7 @@ ${c.bold}Options:${c.reset}
   --force-geometry     Override a failing embed geometry-canary preflight
   --recalibrate-canary Replace the stored canary baseline (first-healthy otherwise)
   --lenient            embed: exit 0 even when some fragments failed (back-compat)
+  --no-rerank          query: fusion order, the reranker is not called
   --fail-on-empty      vsearch/query: exit 2 when the search returns zero results
                        (opt-in; the default stays exit 0 so existing callers under
                        'set -e' are unaffected)
