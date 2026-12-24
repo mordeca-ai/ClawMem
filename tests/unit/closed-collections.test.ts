@@ -519,7 +519,7 @@ describe("Delta 1: text stored for everybody", () => {
       collection: CLOSED,
       path: "plantedpath-state.md",
       title: "Wumpletitle state",
-      body: "## Current State\n\nzorblatt lies at the third berth\n",
+      body: "## Current State\nzorblatt lies at the third berth\n",
       vector: false,
     });
     const paths = [
@@ -532,6 +532,14 @@ describe("Delta 1: text stored for everybody", () => {
       const run = await clawmem(f, ["profile", "rebuild"], { env: OPEN });
       expect(run.code, run.all).toBe(0);
       expect(plantedIn(profileOf(f)), `${handoffPath}: ${profileOf(f)}`).toEqual([]);
+    }
+    // Open, each spelling does reach it: the loop above does not pass on a path nobody resolves.
+    expect((await clawmem(f, ["collection", "open", CLOSED])).code).toBe(0);
+    for (const handoffPath of paths) {
+      store.updateSession("plantedpath-log", { handoffPath });
+      expect((await clawmem(f, ["profile", "rebuild"])).code).toBe(0);
+      expect(profileOf(f), handoffPath).toContain("Current: zorblatt lies at the third berth");
+      store.db.exec("DELETE FROM documents WHERE path = 'profile.md'"); // it would quote itself
     }
     store.close();
   });
