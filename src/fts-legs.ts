@@ -220,7 +220,12 @@ export class FtsLegs {
     });
     try {
       mine.worker.postMessage({
-        id, dbPath, query, limit, collections, ...(leaveOut?.length ? { leaveOut } : {}),
+        id,
+        dbPath,
+        query,
+        limit,
+        collections,
+        ...(leaveOut?.length ? { leaveOut } : {}),
       });
     } catch (e) {
       const p = mine.pending;

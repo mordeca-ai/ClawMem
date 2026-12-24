@@ -110,7 +110,9 @@ function closedMessage(names: string[], what?: string): string {
   const list = names.map((n) => `'${n}'`).join(", ");
   const is = names.length === 1 ? `collection ${list} is` : `collections ${list} are`;
   const readers = names.flatMap((n) => (READERS[n] ? [`'${READERS[n]}' searches ${n}.`] : []));
-  const head = what ? `${what} is refused while ${is} closed.` : `${is[0]!.toUpperCase()}${is.slice(1)} closed.`;
+  const head = what
+    ? `${what} is refused while ${is} closed.`
+    : `${is[0]!.toUpperCase()}${is.slice(1)} closed.`;
   return [head, ...readers].join(" ");
 }
 
@@ -132,7 +134,11 @@ export function leftOutOf(db: Database, named?: readonly string[]): string[] {
  * Called before the names are checked against the registered ones, so a closed collection stays
  * "closed" when it is no longer registered.
  */
-export function refuseClosedScope(db: Database, flag: string | undefined, focusTopic: string | undefined): void {
+export function refuseClosedScope(
+  db: Database,
+  flag: string | undefined,
+  focusTopic: string | undefined,
+): void {
   leftOutOf(db, flag?.trim() ? flag.split(",") : focusTopic?.trim() ? [focusTopic] : []);
 }
 
@@ -143,9 +149,15 @@ export function refuseWhileClosed(db: Database, what: string): void {
 }
 
 /** ` AND <column> NOT IN (...)` for a query of its own; empty when nothing is left out. */
-export function leaveOutSql(column: string, leaveOut: readonly string[]): { sql: string; params: string[] } {
+export function leaveOutSql(
+  column: string,
+  leaveOut: readonly string[],
+): { sql: string; params: string[] } {
   if (leaveOut.length === 0) return { sql: "", params: [] };
-  return { sql: ` AND ${column} NOT IN (${leaveOut.map(() => "?").join(",")})`, params: [...leaveOut] };
+  return {
+    sql: ` AND ${column} NOT IN (${leaveOut.map(() => "?").join(",")})`,
+    params: [...leaveOut],
+  };
 }
 
 /**

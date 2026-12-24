@@ -34,7 +34,11 @@ self.onmessage = (ev: MessageEvent) => {
     // main thread. A no-op unless CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS is set.
     queryBudgetTestStall(query);
     queryBudgetTestFtsFail(query);
-    self.postMessage({ id, ok: true, results: st.searchFTS(query, limit, undefined, collections, undefined, leaveOut) });
+    self.postMessage({
+      id,
+      ok: true,
+      results: st.searchFTS(query, limit, undefined, collections, undefined, leaveOut),
+    });
   } catch (e) {
     self.postMessage({ id, ok: false, error: e instanceof Error ? e.message : String(e) });
   }

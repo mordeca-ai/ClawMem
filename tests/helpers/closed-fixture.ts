@@ -56,8 +56,15 @@ export function seedDoc(store: Store, d: Seed): { id: number; hash: string } {
   if (d.vector !== false) {
     store.ensureVecTable(EMBED_DIM);
     store.insertEmbedding(
-      hash, 0, 0, new Float32Array(fakeEmbedVector(`${d.title} ${d.body}`, EMBED_DIM)),
-      EMBED_MODEL, at, "full", undefined, canonicalDocId(d.collection, d.path),
+      hash,
+      0,
+      0,
+      new Float32Array(fakeEmbedVector(`${d.title} ${d.body}`, EMBED_DIM)),
+      EMBED_MODEL,
+      at,
+      "full",
+      undefined,
+      canonicalDocId(d.collection, d.path),
     );
     store.markEmbedSynced(hash);
   }
@@ -95,14 +102,20 @@ export function writeConfig(root: string, collections: string[]): void {
     lines.push(`  ${name}:`, `    path: ${join(root, "files", name)}`, '    pattern: "**/*.md"');
   }
   lines.push(
-    "lifecycle:", "  archive_after_days: 90", "  type_overrides: {}", "  purge_after_days: null",
-    "  exempt_collections: []", "  dry_run: false", "",
+    "lifecycle:",
+    "  archive_after_days: 90",
+    "  type_overrides: {}",
+    "  purge_after_days: null",
+    "  exempt_collections: []",
+    "  dry_run: false",
+    "",
   );
   writeFileSync(join(root, "config", "config.yaml"), lines.join("\n"));
 }
 
 export function buildFixture(root: string, embedUrl: string): Fixture {
-  for (const dir of ["home", "sessions", "files", "run"]) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ["home", "sessions", "files", "run"])
+    mkdirSync(join(root, dir), { recursive: true });
   writeConfig(root, ["docs", "notes", CLOSED]);
   const db = join(root, "index.sqlite");
   const store = createStore(db);
@@ -136,39 +149,96 @@ export function buildFixture(root: string, embedUrl: string): Fixture {
   seedDoc(store, planted("review", { reviewBy: "2026-01-05" }));
   seedDoc(store, planted("old", { daysOld: 400 }));
   const pair = "alpha bravo charlie delta echoes foxtrot golfing hotel india juliet";
-  const weak = planted("weak", { confidence: 0.2, title: "Wumpletitle quintessor borogove mimsy" }, pair);
-  const kept = planted("kept", { confidence: 0.9, title: "Wumpletitle quintessor borogove mimsy" }, pair);
+  const weak = planted(
+    "weak",
+    { confidence: 0.2, title: "Wumpletitle quintessor borogove mimsy" },
+    pair,
+  );
+  const kept = planted(
+    "kept",
+    { confidence: 0.9, title: "Wumpletitle quintessor borogove mimsy" },
+    pair,
+  );
   seedDoc(store, weak);
   seedDoc(store, { ...kept, body: `${kept.body}once more\n` });
   const archived = seedDoc(store, planted("archived", {}, "attic"));
   store.archiveDocuments([archived.id]);
-  store.insertDocument(CLOSED, "plantedpath-shared.md", "Wumpletitle shared", hashContent(twin), "2026-12-20T00:00:00.000Z", "2026-12-20T00:00:00.000Z");
+  store.insertDocument(
+    CLOSED,
+    "plantedpath-shared.md",
+    "Wumpletitle shared",
+    hashContent(twin),
+    "2026-12-20T00:00:00.000Z",
+    "2026-12-20T00:00:00.000Z",
+  );
   // Not embedded yet, so `embed` names it in its log.
   seedDoc(store, planted("pending", { vector: false }));
 
   const now = "2026-12-20T00:00:00.000Z";
   store.insertSession("plantedpath-log", now, "host");
-  store.updateSession("plantedpath-log", { endedAt: now, handoffPath: `${CLOSED}/plantedpath-handoff.md`, summary: "zorblatt summary" });
-  store.db.prepare("INSERT INTO co_activations VALUES (?, ?, 5, ?)").run(`${CLOSED}/${PLANTED_DOC}`, "docs/harbour-0.md", now);
-  store.db.prepare("INSERT INTO causal_runs (run_key, source, mode, outcome, started_at) VALUES ('run-1', 'cli', 'shadow', 'ok', ?)").run(now);
-  store.db.prepare("INSERT INTO causal_run_events (run_id, scope, event_type, detail, created_at) VALUES (1, 'pair', 'placeholder_reasoning', 'inkwell detail', ?)").run(now);
-  store.db.prepare("INSERT INTO memory_relations (source_id, target_id, relation_type, weight, metadata, created_at) VALUES (?, 1, 'causal', 0.9, 'zorblatt metadata', ?)").run(main.id, now);
-  store.db.prepare("INSERT INTO entity_nodes (entity_id, entity_type, name, created_at, vault) VALUES ('default:project:quayside', 'project', 'Quayside', ?, 'default')").run(now);
-  store.db.prepare("INSERT INTO entity_triples (subject_entity_id, predicate, object_literal, source_doc_id) VALUES ('default:project:quayside', 'uses', 'zorblatt', ?)").run(main.id);
+  store.updateSession("plantedpath-log", {
+    endedAt: now,
+    handoffPath: `${CLOSED}/plantedpath-handoff.md`,
+    summary: "zorblatt summary",
+  });
+  store.db
+    .prepare("INSERT INTO co_activations VALUES (?, ?, 5, ?)")
+    .run(`${CLOSED}/${PLANTED_DOC}`, "docs/harbour-0.md", now);
+  store.db
+    .prepare(
+      "INSERT INTO causal_runs (run_key, source, mode, outcome, started_at) VALUES ('run-1', 'cli', 'shadow', 'ok', ?)",
+    )
+    .run(now);
+  store.db
+    .prepare(
+      "INSERT INTO causal_run_events (run_id, scope, event_type, detail, created_at) VALUES (1, 'pair', 'placeholder_reasoning', 'inkwell detail', ?)",
+    )
+    .run(now);
+  store.db
+    .prepare(
+      "INSERT INTO memory_relations (source_id, target_id, relation_type, weight, metadata, created_at) VALUES (?, 1, 'causal', 0.9, 'zorblatt metadata', ?)",
+    )
+    .run(main.id, now);
+  store.db
+    .prepare(
+      "INSERT INTO entity_nodes (entity_id, entity_type, name, created_at, vault) VALUES ('default:project:quayside', 'project', 'Quayside', ?, 'default')",
+    )
+    .run(now);
+  store.db
+    .prepare(
+      "INSERT INTO entity_triples (subject_entity_id, predicate, object_literal, source_doc_id) VALUES ('default:project:quayside', 'uses', 'zorblatt', ?)",
+    )
+    .run(main.id);
   // Their stored fingerprints are stale, so the vector sample of `doctor` names a planted path.
-  store.db.prepare("UPDATE content_vectors SET embed_input_fp = 'stale' WHERE canonical_id IS NOT NULL AND hash IN (SELECT hash FROM documents WHERE path LIKE 'plantedpath-%' AND path != 'plantedpath-shared.md')").run();
+  store.db
+    .prepare(
+      "UPDATE content_vectors SET embed_input_fp = 'stale' WHERE canonical_id IS NOT NULL AND hash IN (SELECT hash FROM documents WHERE path LIKE 'plantedpath-%' AND path != 'plantedpath-shared.md')",
+    )
+    .run();
   // Built while the collection was open: the stored profile quotes it.
   updateProfile(store);
   store.saveMemory({
-    collection: "_clawmem", path: "diary/one.md", title: "Inkwell diary entry", body: "quiet day",
-    contentType: "note", confidence: 0.7, semanticPayload: "diary one",
+    collection: "_clawmem",
+    path: "diary/one.md",
+    title: "Inkwell diary entry",
+    body: "quiet day",
+    contentType: "note",
+    confidence: 0.7,
+    semanticPayload: "diary one",
   });
   // Both were written with the wall clock, and scores carry a recency part.
-  store.db.prepare("UPDATE documents SET created_at = ?, modified_at = ?, last_accessed_at = ? WHERE collection = '_clawmem'").run(now, now, now);
+  store.db
+    .prepare(
+      "UPDATE documents SET created_at = ?, modified_at = ?, last_accessed_at = ? WHERE collection = '_clawmem'",
+    )
+    .run(now, now, now);
   store.close();
 
   // One file whose frontmatter does not parse: the indexer names it in a warning.
-  writeFileSync(join(root, "files", CLOSED, "plantedpath-broken.md"), "---\ntitle: [\n---\n\nplain words\n");
+  writeFileSync(
+    join(root, "files", CLOSED, "plantedpath-broken.md"),
+    "---\ntitle: [\n---\n\nplain words\n",
+  );
   writeFileSync(join(root, "files", "docs", "quay.md"), "# Quay\n\nplain words\n");
   return { root, db, env: fixtureEnv(root, embedUrl) };
 }
@@ -183,16 +253,25 @@ export function copyFixture(from: Fixture, to: string, embedUrl: string): Fixtur
 export type Run = { code: number; stdout: string; stderr: string; all: string };
 
 export async function clawmem(
-  fixture: Fixture, args: string[],
+  fixture: Fixture,
+  args: string[],
   opts: { env?: Record<string, string>; stdin?: string; preload?: string } = {},
 ): Promise<Run> {
   const preload = opts.preload ? ["--preload", opts.preload] : [];
-  const proc = Bun.spawn([process.execPath, ...preload, join(REPO_ROOT, "src/clawmem.ts"), ...args], {
-    cwd: fixture.root, env: { ...fixture.env, ...opts.env },
-    stdin: new Blob([opts.stdin ?? ""]), stdout: "pipe", stderr: "pipe",
-  });
+  const proc = Bun.spawn(
+    [process.execPath, ...preload, join(REPO_ROOT, "src/clawmem.ts"), ...args],
+    {
+      cwd: fixture.root,
+      env: { ...fixture.env, ...opts.env },
+      stdin: new Blob([opts.stdin ?? ""]),
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
   const [code, stdout, stderr] = await Promise.all([
-    proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
   ]);
   return { code, stdout, stderr, all: stdout + stderr };
 }
@@ -205,7 +284,12 @@ export function mark(fixture: Fixture, closed: boolean, name: string = CLOSED): 
   store.close();
 }
 
-export type Serve = { base: string; proc: ReturnType<typeof Bun.spawn>; stderr: () => string; stop: () => Promise<void> };
+export type Serve = {
+  base: string;
+  proc: ReturnType<typeof Bun.spawn>;
+  stderr: () => string;
+  stop: () => Promise<void>;
+};
 
 /** The real `clawmem serve` on a free port. */
 export async function startServe(
@@ -214,21 +298,48 @@ export async function startServe(
 ): Promise<Serve> {
   const preload = opts.preload ? ["--preload", opts.preload] : [];
   const proc = Bun.spawn(
-    [process.execPath, ...preload, opts.cli ?? join(REPO_ROOT, "src/clawmem.ts"), "serve", "--host", "127.0.0.1", "--port", "0"],
+    [
+      process.execPath,
+      ...preload,
+      opts.cli ?? join(REPO_ROOT, "src/clawmem.ts"),
+      "serve",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+    ],
     { cwd: fixture.root, env: { ...fixture.env, ...opts.env }, stdout: "pipe", stderr: "pipe" },
   );
   let err = "";
-  void (async () => { for await (const c of proc.stderr as ReadableStream<Uint8Array>) err += new TextDecoder().decode(c); })();
+  void (async () => {
+    for await (const c of proc.stderr as ReadableStream<Uint8Array>)
+      err += new TextDecoder().decode(c);
+  })();
   let out = "";
   let base = "";
   for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
     out += new TextDecoder().decode(chunk);
     const port = out.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
-    if (port) { base = `http://127.0.0.1:${port}`; break; }
+    if (port) {
+      base = `http://127.0.0.1:${port}`;
+      break;
+    }
   }
   if (!base) throw new Error(`serve ended without a port (exit ${await proc.exited}): ${err}`);
-  return { base, proc, stderr: () => err, stop: async () => { proc.kill(); await proc.exited; } };
+  return {
+    base,
+    proc,
+    stderr: () => err,
+    stop: async () => {
+      proc.kill();
+      await proc.exited;
+    },
+  };
 }
 
 export const postQuery = (base: string, body: Record<string, unknown>): Promise<Response> =>
-  fetch(`${base}/query`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  fetch(`${base}/query`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });

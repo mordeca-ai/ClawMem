@@ -8,8 +8,19 @@ import { ROUTE_RULES } from "../../src/closed-collections.ts";
 import { routes } from "../../src/server.ts";
 import { createStore } from "../../src/store.ts";
 import {
-  buildFixture, clawmem, CLOSED, copyFixture, FOCUS_SESSION, mark, plantedIn, postQuery, QUERY, REPO_ROOT,
-  startServe, type Fixture, type Serve,
+  buildFixture,
+  clawmem,
+  CLOSED,
+  copyFixture,
+  FOCUS_SESSION,
+  mark,
+  plantedIn,
+  postQuery,
+  QUERY,
+  REPO_ROOT,
+  startServe,
+  type Fixture,
+  type Serve,
 } from "../helpers/closed-fixture.ts";
 import { startFakeEmbedServer, type FakeEmbedServer } from "../helpers/fake-embed-server.ts";
 
@@ -48,9 +59,26 @@ const SETTINGS: Array<[string, Record<string, string>]> = [
   ["no budget, no deadline", {}],
   ["a vector deadline", { CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000" }],
   ["a budget", { CLAWMEM_QUERY_BUDGET_MS: "120000" }],
-  ["a budget and a vector deadline", { CLAWMEM_QUERY_BUDGET_MS: "120000", CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000" }],
-  ["both, the scoped scan off", { CLAWMEM_QUERY_BUDGET_MS: "120000", CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000", CLAWMEM_QUERY_VEC_SCOPED_SCAN: "0" }],
-  ["both, one after the other", { CLAWMEM_QUERY_BUDGET_MS: "120000", CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000", CLAWMEM_QUERY_FTS_VEC_OVERLAP: "0" }],
+  [
+    "a budget and a vector deadline",
+    { CLAWMEM_QUERY_BUDGET_MS: "120000", CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000" },
+  ],
+  [
+    "both, the scoped scan off",
+    {
+      CLAWMEM_QUERY_BUDGET_MS: "120000",
+      CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000",
+      CLAWMEM_QUERY_VEC_SCOPED_SCAN: "0",
+    },
+  ],
+  [
+    "both, one after the other",
+    {
+      CLAWMEM_QUERY_BUDGET_MS: "120000",
+      CLAWMEM_QUERY_VEC_DEADLINE_MS: "120000",
+      CLAWMEM_QUERY_FTS_VEC_OVERLAP: "0",
+    },
+  ],
 ];
 
 describe.each(SETTINGS)("5+7: POST /query with %s", (_name, env) => {
@@ -85,7 +113,11 @@ describe.each(SETTINGS)("5+7: POST /query with %s", (_name, env) => {
 
   test("named, or by the focus of a session: 403, and the service lives on", async () => {
     mark(f, true);
-    for (const body of [{ collection: CLOSED }, { collection: "Monchujo" }, { session_id: FOCUS_SESSION }]) {
+    for (const body of [
+      { collection: CLOSED },
+      { collection: "Monchujo" },
+      { session_id: FOCUS_SESSION },
+    ]) {
       const refused = await ask(body);
       expect(refused.status, refused.text).toBe(403);
       expect(JSON.parse(refused.text).error).toContain("monchujo search");
@@ -135,20 +167,36 @@ describe("1: every other route", () => {
   const request = (base: string, name: string, docid: string) => {
     const [method, path] = name.split(" ") as [string, string];
     const url = `${base}${path.replace(":docid", docid)}${path === "/documents" ? "?pattern=monchujo/*.md" : ""}`;
-    const body = JSON.stringify({ query: QUERY, limit: 40, compact: false, mode: "hybrid", collection: path === "/reindex" ? "docs" : undefined, dry_run: true });
-    return fetch(url, method === "GET" ? {} : { method, headers: { "Content-Type": "application/json" }, body });
+    const body = JSON.stringify({
+      query: QUERY,
+      limit: 40,
+      compact: false,
+      mode: "hybrid",
+      collection: path === "/reindex" ? "docs" : undefined,
+      dry_run: true,
+    });
+    return fetch(
+      url,
+      method === "GET" ? {} : { method, headers: { "Content-Type": "application/json" }, body },
+    );
   };
 
   test("a server that started before the marker refuses each one that reads stored text", async () => {
     const f = own();
     const store = createStore(f.db);
-    const docid = (store.db.prepare("SELECT hash FROM documents WHERE path = 'plantedpath-session.md'").get() as { hash: string }).hash.slice(0, 6);
+    const docid = (
+      store.db
+        .prepare("SELECT hash FROM documents WHERE path = 'plantedpath-session.md'")
+        .get() as { hash: string }
+    ).hash.slice(0, 6);
     const serve = await startServe(f);
     try {
       const names = routes.map((r) => `${r.method} ${r.path}`);
       const refused = names.filter((name) => ROUTE_RULES[name] === "refused");
       const shown: string[] = [];
-      for (const name of refused) if (plantedIn(await (await request(serve.base, name, docid)).text()).length > 0) shown.push(name);
+      for (const name of refused)
+        if (plantedIn(await (await request(serve.base, name, docid)).text()).length > 0)
+          shown.push(name);
       expect(shown.length, shown.join()).toBeGreaterThan(8); // open, they do show it
       store.setVaultFlag(`closed_collection:${CLOSED}`, "1");
       for (const name of names) {
@@ -178,24 +226,43 @@ describe("1: every other route", () => {
 
 describe("8: an MCP server that started before the marker", () => {
   /** A valid argument for each required input, aimed at the planted session. */
-  const argsFor = (schema: { required?: string[]; properties?: Record<string, { type?: string }> }, docid: string) =>
-    Object.fromEntries((schema.required ?? []).map((key) => {
-      const given: Record<string, unknown> = {
-        docid, file: `${CLOSED}/plantedpath-session.md`, pattern: `${CLOSED}/*.md`, entity: "Quayside", vault: "none", content_root: "/nowhere",
-      };
-      return [key, given[key] ?? QUERY];
-    }));
+  const argsFor = (
+    schema: { required?: string[]; properties?: Record<string, { type?: string }> },
+    docid: string,
+  ) =>
+    Object.fromEntries(
+      (schema.required ?? []).map((key) => {
+        const given: Record<string, unknown> = {
+          docid,
+          file: `${CLOSED}/plantedpath-session.md`,
+          pattern: `${CLOSED}/*.md`,
+          entity: "Quayside",
+          vault: "none",
+          content_root: "/nowhere",
+        };
+        return [key, given[key] ?? QUERY];
+      }),
+    );
 
   test("refuses its next call, whatever the tool; opened by the variable it goes on", async () => {
     for (const opened of [false, true]) {
       const f = own();
       const store = createStore(f.db);
-      const docid = (store.db.prepare("SELECT hash FROM documents WHERE path = 'plantedpath-session.md'").get() as { hash: string }).hash.slice(0, 6);
+      const docid = (
+        store.db
+          .prepare("SELECT hash FROM documents WHERE path = 'plantedpath-session.md'")
+          .get() as { hash: string }
+      ).hash.slice(0, 6);
       const client = new Client({ name: "closed-tests", version: "0.0.0" });
-      await client.connect(new StdioClientTransport({
-        command: process.execPath, args: [join(REPO_ROOT, "src/clawmem.ts"), "mcp"], cwd: f.root,
-        env: { ...f.env, ...(opened ? OPEN : {}) }, stderr: "ignore",
-      }));
+      await client.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [join(REPO_ROOT, "src/clawmem.ts"), "mcp"],
+          cwd: f.root,
+          env: { ...f.env, ...(opened ? OPEN : ({} as Record<string, string>)) },
+          stderr: "ignore",
+        }),
+      );
       try {
         const { tools } = await client.listTools();
         expect(tools.length).toBeGreaterThan(25);
@@ -204,8 +271,14 @@ describe("8: an MCP server that started before the marker", () => {
 
         store.setVaultFlag(`closed_collection:${CLOSED}`, "1");
         if (opened) {
-          for (const [name, args] of [["search", { query: QUERY, limit: 40 }], ["get", { file: `${CLOSED}/plantedpath-session.md` }]] as const) {
-            expect(plantedIn(JSON.stringify(await client.callTool({ name, arguments: args }))), name).not.toEqual([]);
+          for (const [name, args] of [
+            ["search", { query: QUERY, limit: 40 }],
+            ["get", { file: `${CLOSED}/plantedpath-session.md` }],
+          ] as const) {
+            expect(
+              plantedIn(JSON.stringify(await client.callTool({ name, arguments: args }))),
+              name,
+            ).not.toEqual([]);
           }
           continue;
         }
@@ -230,12 +303,21 @@ describe("8: an MCP server that started before the marker", () => {
     const other = own();
     mark(other, true);
     const client = new Client({ name: "closed-tests", version: "0.0.0" });
-    await client.connect(new StdioClientTransport({
-      command: process.execPath, args: [join(REPO_ROOT, "src/clawmem.ts"), "mcp"], cwd: f.root,
-      env: { ...f.env, CLAWMEM_VAULTS: JSON.stringify({ other: other.db }) }, stderr: "ignore",
-    }));
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [join(REPO_ROOT, "src/clawmem.ts"), "mcp"],
+        cwd: f.root,
+        env: { ...f.env, CLAWMEM_VAULTS: JSON.stringify({ other: other.db }) },
+        stderr: "ignore",
+      }),
+    );
     try {
-      const get = (vault?: string) => client.callTool({ name: "get", arguments: { file: `${CLOSED}/plantedpath-session.md`, vault } });
+      const get = (vault?: string) =>
+        client.callTool({
+          name: "get",
+          arguments: { file: `${CLOSED}/plantedpath-session.md`, vault },
+        });
       expect(plantedIn(JSON.stringify(await get()))).not.toEqual([]);
       const refused = await get("other");
       expect(refused.isError).toBe(true);

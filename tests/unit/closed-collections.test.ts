@@ -1,13 +1,30 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { COMMAND_RULES, HOOK_RULES, ROUTE_RULES } from "../../src/closed-collections.ts";
 import { routes } from "../../src/server.ts";
 import { createStore, renameCollection } from "../../src/store.ts";
 import {
-  buildFixture, clawmem, CLOSED, copyFixture, FOCUS_SESSION, plantedIn, PLANTED_DOC, QUERY, REPO_ROOT,
-  writeConfig, type Fixture, type Run,
+  buildFixture,
+  clawmem,
+  CLOSED,
+  copyFixture,
+  FOCUS_SESSION,
+  plantedIn,
+  PLANTED_DOC,
+  QUERY,
+  REPO_ROOT,
+  writeConfig,
+  type Fixture,
+  type Run,
 } from "../helpers/closed-fixture.ts";
 import { startFakeEmbedServer, type FakeEmbedServer } from "../helpers/fake-embed-server.ts";
 
@@ -59,11 +76,25 @@ const COMMANDS: Record<string, Way> = {
   list: { args: ["list", "-n", "100"], closed: 0, opens: true },
   "lifecycle search": { args: ["lifecycle", "search", "attic"], closed: 0, opens: true },
   "lifecycle sweep": { args: ["lifecycle", "sweep", "--dry-run"], closed: 0, opens: true },
-  "lifecycle restore": { args: ["lifecycle", "restore", "--query", "attic"], closed: 0, opens: true },
+  "lifecycle restore": {
+    args: ["lifecycle", "restore", "--query", "attic"],
+    closed: 0,
+    opens: true,
+  },
   "lifecycle status": { args: ["lifecycle", "status"], closed: 0, opens: false },
   consolidate: { args: ["consolidate", "--dry-run"], closed: 0, opens: true },
-  "surface context": { args: ["surface", "--context", "--stdin"], stdin: PROMPT, closed: 0, opens: true },
-  "surface bootstrap": { args: ["surface", "--bootstrap", "--stdin"], stdin: "surface-session", closed: 0, opens: true },
+  "surface context": {
+    args: ["surface", "--context", "--stdin"],
+    stdin: PROMPT,
+    closed: 0,
+    opens: true,
+  },
+  "surface bootstrap": {
+    args: ["surface", "--bootstrap", "--stdin"],
+    stdin: "surface-session",
+    closed: 0,
+    opens: true,
+  },
   "update-context": { args: ["update-context"], closed: 0, opens: false },
   log: { args: ["log"], closed: 3, opens: true },
   budget: { args: ["budget"], closed: 3, opens: true },
@@ -78,7 +109,11 @@ const COMMANDS: Record<string, Way> = {
   "diary read": { args: ["diary", "read"], closed: 0, opens: false },
   init: { args: ["init"], closed: 0, opens: false },
   "collection list": { args: ["collection", "list"], closed: 0, opens: false },
-  "collection add": { args: ["collection", "add", "files/docs", "--name", "more"], closed: 0, opens: false },
+  "collection add": {
+    args: ["collection", "add", "files/docs", "--name", "more"],
+    closed: 0,
+    opens: false,
+  },
   "collection remove": { args: ["collection", "remove", "notes"], closed: 0, opens: false },
   "collection close": { args: ["collection", "close", CLOSED], closed: 0, opens: false },
   "collection open": { args: ["collection", "open", CLOSED], closed: 0, opens: false },
@@ -109,7 +144,11 @@ const HOOKS: Record<string, { closed: number; opens: boolean; input?: Record<str
   "session-bootstrap": { closed: 0, opens: true },
   "staleness-check": { closed: 0, opens: false }, // a SessionStart hook prints no context; `surface bootstrap` does
   "postcompact-inject": { closed: 0, opens: true },
-  "pretool-inject": { closed: 0, opens: true, input: { tool_input: { file_path: "timetable.md ferry" } } },
+  "pretool-inject": {
+    closed: 0,
+    opens: true,
+    input: { tool_input: { file_path: "timetable.md ferry" } },
+  },
   "decision-extractor": { closed: 0, opens: false },
   "handoff-generator": { closed: 0, opens: false },
   "feedback-loop": { closed: 0, opens: false },
@@ -119,9 +158,15 @@ const HOOKS: Record<string, { closed: number; opens: boolean; input?: Record<str
 
 /** Files some commands read: a gold file and a small chat export. */
 function dress(f: Fixture): Fixture {
-  writeFileSync(join(f.root, "gold.jsonl"), `${JSON.stringify({ query: QUERY, relevant: ["docs/harbour-1.md"] })}\n`);
+  writeFileSync(
+    join(f.root, "gold.jsonl"),
+    `${JSON.stringify({ query: QUERY, relevant: ["docs/harbour-1.md"] })}\n`,
+  );
   mkdirSync(join(f.root, "talks"), { recursive: true });
-  writeFileSync(join(f.root, "talks", "one.txt"), "User: hello\nAssistant: hi, how are the boats\nUser: fine\nAssistant: good to hear\n");
+  writeFileSync(
+    join(f.root, "talks", "one.txt"),
+    "User: hello\nAssistant: hi, how are the boats\nUser: fine\nAssistant: good to hear\n",
+  );
   return f;
 }
 
@@ -166,10 +211,16 @@ describe("1+2: every command, closed and opened by the variable", () => {
   });
 
   test("watch names no planted file", async () => {
-    for (const [env, seen] of [[{}, false], [OPEN, true]] as const) {
+    for (const [env, seen] of [
+      [{}, false],
+      [OPEN, true],
+    ] as const) {
       const f = own();
       const proc = Bun.spawn([process.execPath, join(REPO_ROOT, "src/clawmem.ts"), "watch"], {
-        cwd: f.root, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe",
+        cwd: f.root,
+        env: { ...f.env, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
       });
       let out = "";
       const target = join(f.root, "files", CLOSED, "plantedpath-live.md");
@@ -201,18 +252,34 @@ describe("3: nothing in the code is without a rule", () => {
     const commands = cases(body("main"), 6).filter((name) => !name.startsWith("-"));
     expect(commands.length).toBeGreaterThan(30);
     expect(Object.keys(COMMAND_RULES).sort()).toEqual([...commands].sort());
-    const covered = new Set([...Object.keys(COMMANDS).map((k) => k.split(" ")[0]!), ...Object.keys(NOT_RUN)]);
+    const covered = new Set([
+      ...Object.keys(COMMANDS).map((k) => k.split(" ")[0]!),
+      ...Object.keys(NOT_RUN),
+    ]);
     expect([...covered].sort()).toEqual([...commands].sort());
   });
 
   test("subcommands of the commands whose answer depends on them", () => {
-    for (const [fn, command, indent] of [["cmdLifecycle", "lifecycle", 4], ["cmdDiary", "diary", 4]] as const) {
+    for (const [fn, command, indent] of [
+      ["cmdLifecycle", "lifecycle", 4],
+      ["cmdDiary", "diary", 4],
+    ] as const) {
       const subs = cases(body(fn), indent).map((sub) => `${command} ${sub}`);
       expect(subs.length).toBeGreaterThan(1);
-      expect(Object.keys(COMMANDS).filter((k) => k.startsWith(`${command} `)).sort()).toEqual(subs.sort());
+      expect(
+        Object.keys(COMMANDS)
+          .filter((k) => k.startsWith(`${command} `))
+          .sort(),
+      ).toEqual(subs.sort());
     }
-    const collection = [...body("main").matchAll(/^ {10}case "([a-z]+)":/gm)].map((m) => `collection ${m[1]}`);
-    expect(Object.keys(COMMANDS).filter((k) => k.startsWith("collection ")).sort()).toEqual(collection.sort());
+    const collection = [...body("main").matchAll(/^ {10}case "([a-z]+)":/gm)].map(
+      (m) => `collection ${m[1]}`,
+    );
+    expect(
+      Object.keys(COMMANDS)
+        .filter((k) => k.startsWith("collection "))
+        .sort(),
+    ).toEqual(collection.sort());
   });
 
   test("hooks", () => {
@@ -228,12 +295,17 @@ describe("3: nothing in the code is without a rule", () => {
   });
 
   test("a refused command exits 3 and the others do not", () => {
-    const exits = (name: string) => Object.entries(COMMANDS).filter(([k]) => k.split(" ")[0] === name).map(([, w]) => w.closed);
+    const exits = (name: string) =>
+      Object.entries(COMMANDS)
+        .filter(([k]) => k.split(" ")[0] === name)
+        .map(([, w]) => w.closed);
     for (const [name, rule] of Object.entries(COMMAND_RULES)) {
       if (rule === "refused") expect(exits(name), name).toEqual([3]);
-      if (rule === "leaves-out" || rule === "no-stored-text") expect(exits(name), name).not.toContain(3);
+      if (rule === "leaves-out" || rule === "no-stored-text")
+        expect(exits(name), name).not.toContain(3);
     }
-    for (const [name, rule] of Object.entries(HOOK_RULES)) expect(HOOKS[name]!.closed === 3, name).toBe(rule === "refused");
+    for (const [name, rule] of Object.entries(HOOK_RULES))
+      expect(HOOKS[name]!.closed === 3, name).toBe(rule === "refused");
   });
 });
 
@@ -251,7 +323,10 @@ describe("6: the marker is in the index, not in the config", () => {
     expect((await clawmem(f, ["collection", "remove", CLOSED])).code).toBe(0);
     await shut(f); // "closed" before "unknown": exit 3, although the name is not registered now
     expect((await clawmem(f, ["search", QUERY, "-c", "nosuch"])).code).toBe(1);
-    expect((await clawmem(f, ["collection", "add", join(f.root, "files", CLOSED), "--name", CLOSED])).code).toBe(0);
+    expect(
+      (await clawmem(f, ["collection", "add", join(f.root, "files", CLOSED), "--name", CLOSED]))
+        .code,
+    ).toBe(0);
     await shut(f);
     const empty = join(f.root, "empty-config");
     mkdirSync(empty);
@@ -264,7 +339,9 @@ describe("6: the marker is in the index, not in the config", () => {
     expect(typo.code).toBe(1);
     expect(typo.stderr).toContain("Unknown collection 'monchuyo'");
     expect((await clawmem(f, ["collection", "open", "monchuyo"])).code).toBe(1);
-    expect((await clawmem(f, ["collection", "list"])).stdout.match(/Closed: {3}yes/g)).toHaveLength(1);
+    expect((await clawmem(f, ["collection", "list"])).stdout.match(/Closed: {3}yes/g)).toHaveLength(
+      1,
+    );
     // Registered nowhere, but its documents are in the index: known.
     writeConfig(f.root, ["docs"]);
     expect((await clawmem(f, ["collection", "close", "notes"])).code).toBe(0);
@@ -279,7 +356,9 @@ describe("6: the marker is in the index, not in the config", () => {
     try {
       const store = createStore(f.db);
       renameCollection(store.db, CLOSED, "elsewhere");
-      expect(store.searchFTS(QUERY, 60).filter((r) => plantedIn(r.filepath).length > 0)).toEqual([]);
+      expect(store.searchFTS(QUERY, 60).filter((r) => plantedIn(r.filepath).length > 0)).toEqual(
+        [],
+      );
       expect(() => store.searchFTS(QUERY, 5, undefined, ["elsewhere"])).toThrow("closed");
       store.close();
     } finally {
@@ -293,7 +372,13 @@ describe("6: the marker is in the index, not in the config", () => {
     const store = createStore(f.db);
     store.db.exec("ALTER TABLE vault_flags RENAME COLUMN flag TO other");
     store.close();
-    for (const args of [["search", QUERY], ["vsearch", QUERY], ["query", QUERY], ["list"], ["log"]]) {
+    for (const args of [
+      ["search", QUERY],
+      ["vsearch", QUERY],
+      ["query", QUERY],
+      ["list"],
+      ["log"],
+    ]) {
       const run = await clawmem(f, args);
       expect(run.code, run.all).toBe(3);
       expect(run.stdout).toBe("");
@@ -302,10 +387,19 @@ describe("6: the marker is in the index, not in the config", () => {
 });
 
 describe("7: a closed collection that is named refuses the whole call", () => {
-  const COMMAND = [["search", QUERY], ["vsearch", QUERY], ["query", QUERY], ["list"], ["lifecycle", "restore"]];
+  const COMMAND = [
+    ["search", QUERY],
+    ["vsearch", QUERY],
+    ["query", QUERY],
+    ["list"],
+    ["lifecycle", "restore"],
+  ];
   test.each(COMMAND)("%s", async (...args) => {
     const flag = args[0] === "lifecycle" ? "--collection" : "-c";
-    const names = args[0] === "list" || args[0] === "lifecycle" ? [CLOSED] : [CLOSED, `docs,${CLOSED}`, "docs, Monchujo"];
+    const names =
+      args[0] === "list" || args[0] === "lifecycle"
+        ? [CLOSED]
+        : [CLOSED, `docs,${CLOSED}`, "docs, Monchujo"];
     for (const name of names) {
       const run = await clawmem(closed, [...args.filter(Boolean), flag, name]);
       expect(run.code, run.all).toBe(3);
@@ -327,8 +421,13 @@ describe("7: a closed collection that is named refuses the whole call", () => {
 
   test("the commands that read only _clawmem refuse when that one is closed", async () => {
     const f = own();
-    const ways = [["diary", "read"], ["causal-audit", "--run", "run-1"], ["migrate", "causal-witnesses", "--preflight"]];
-    for (const args of ways.slice(0, 2)) expect((await clawmem(f, args)).stdout.toLowerCase()).toContain("inkwell");
+    const ways = [
+      ["diary", "read"],
+      ["causal-audit", "--run", "run-1"],
+      ["migrate", "causal-witnesses", "--preflight"],
+    ];
+    for (const args of ways.slice(0, 2))
+      expect((await clawmem(f, args)).stdout.toLowerCase()).toContain("inkwell");
     expect((await clawmem(f, ["collection", "close", "_clawmem"])).code).toBe(0);
     for (const args of ways) {
       const run = await clawmem(f, args);
@@ -339,17 +438,24 @@ describe("7: a closed collection that is named refuses the whole call", () => {
 });
 
 test("10: an unknown name in the variable warns, and the search answers", async () => {
-  const run = await clawmem(closed, ["search", QUERY, "--json"], { env: { CLAWMEM_OPEN_COLLECTIONS: `gone,${CLOSED}` } });
+  const run = await clawmem(closed, ["search", QUERY, "--json"], {
+    env: { CLAWMEM_OPEN_COLLECTIONS: `gone,${CLOSED}` },
+  });
   expect(run.code).toBe(0);
   expect(run.stderr.match(/no collection 'gone'/g)).toHaveLength(1);
   expect(plantedIn(run.stdout)).not.toEqual([]);
   // A known one that is simply not closed: no warning.
-  expect((await clawmem(closed, ["search", QUERY], { env: { CLAWMEM_OPEN_COLLECTIONS: "docs" } })).stderr).not.toContain("no collection");
+  expect(
+    (await clawmem(closed, ["search", QUERY], { env: { CLAWMEM_OPEN_COLLECTIONS: "docs" } }))
+      .stderr,
+  ).not.toContain("no collection");
 });
 
 test("the planted document is really there", () => {
   const store = createStore(closed.db);
-  const row = store.db.prepare("SELECT title FROM documents WHERE collection = ? AND path = ? AND active = 1").get(CLOSED, PLANTED_DOC);
+  const row = store.db
+    .prepare("SELECT title FROM documents WHERE collection = ? AND path = ? AND active = 1")
+    .get(CLOSED, PLANTED_DOC);
   store.close();
   expect(plantedIn(JSON.stringify(row))).not.toEqual([]);
 });
