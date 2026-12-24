@@ -95,6 +95,8 @@ The CLI `query`, and `clawmem serve`'s `POST /query` that runs it, rerank the to
 
 Rerank time grows with the number of candidates, so a lower cap suits a caller that keeps a few hits under a short budget. The cap changes only the rerank: each retrieval arm still fetches 60 or more candidates, so fusion ranks the same pool. A document that fusion places below the cap can no longer be lifted by the reranker, so check the top hits on real queries before lowering it. The MCP `query` tool, the REST hybrid search modes and the Postgres path do not read this variable.
 
+`clawmem query --no-rerank` and `POST /query` with `"rerank": false` skip the reranker for that one request. The answer is the fusion order, on the same score scale as when the reranker fails.
+
 ## Vector-leg cap
 
 Each vec or hyde expansion runs its own vector search. On sqlite an unscoped vector search scans the whole `vectors_vec` table: about 0.7-1.4s per leg on a 341k-fragment vault. A query with two vec legs and one hyde leg pays that four times. A collection-scoped leg the scoped scan serves (below) costs far less, so the cap matters mainly for unscoped and large-scope queries.

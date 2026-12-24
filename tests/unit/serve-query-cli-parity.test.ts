@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
+import { servePort } from "../helpers/serve-port.ts";
 
 // ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
 setDefaultTimeout(0);
@@ -74,13 +75,6 @@ function seed(): void {
   store.close();
 }
 
-async function freePort(): Promise<number> {
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
-  const port = probe.port as number;
-  probe.stop(true);
-  return port;
-}
-
 let serve: ReturnType<typeof Bun.spawn> | null = null;
 let base = "";
 
@@ -129,11 +123,10 @@ function stable(hits: unknown): unknown {
 
 beforeAll(async () => {
   seed();
-  const port = await freePort();
-  base = `http://127.0.0.1:${port}`;
-  serve = Bun.spawn([process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", String(port)], {
+  serve = Bun.spawn([process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", "0"], {
     cwd: REPO_ROOT, env: cliEnv(), stdout: "pipe", stderr: "pipe",
   });
+  base = `http://127.0.0.1:${await servePort(serve)}`;
   await waitHealthy();
 });
 

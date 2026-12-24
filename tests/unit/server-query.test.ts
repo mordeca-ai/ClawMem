@@ -13,11 +13,13 @@ const hit: QueryJsonHit = {
 
 describe("POST /query", () => {
   const calls: Array<[string, string | undefined, number, string | undefined]> = [];
+  const rerankArgs: Array<boolean | undefined> = [];
   let server: ReturnType<typeof startServer>;
   let base: string;
 
   beforeAll(() => {
-    server = startServer({} as Store, 0, "127.0.0.1", async (query, collection, limit, sessionId) => {
+    server = startServer({} as Store, 0, "127.0.0.1", async (query, collection, limit, sessionId, _arrivedAt, rerank) => {
+      rerankArgs.push(rerank);
       calls.push([query, collection, limit, sessionId]);
       if (collection === "unknown-collection") throw new QueryRequestError("Unknown collection 'unknown-collection'.");
       if (query === "explode") throw new Error("pipeline fault");
@@ -56,6 +58,12 @@ describe("POST /query", () => {
     expect(calls.at(-1)).toEqual(["relay policy", undefined, 3, "0f2c4d6e-a1b2"]);
   });
 
+  // master-harness-vn4rz.37: absent stays absent, so the handler's own default applies.
+  test.each([[{}, undefined], [{ rerank: true }, true], [{ rerank: false }, false]])("rerank %p reaches the handler", async (extra, want) => {
+    expect((await post({ query: "relay policy", ...extra })).status).toBe(200);
+    expect(rerankArgs.at(-1)).toBe(want);
+  });
+
   test("a whole long prompt (past the old 2000-char cap) is accepted up to QUERY_MAX_CHARS", async () => {
     const long = "relay policy ".repeat(1200).slice(0, 15_000);
     expect((await post({ query: long })).status).toBe(200);
@@ -84,6 +92,9 @@ describe("POST /query", () => {
     { query: "relay policy", session_id: "../escape" },
     { query: "relay policy", session_id: "a".repeat(129) },
     { query: "relay policy", session_id: 42 },
+    { query: "relay policy", rerank: "false" },
+    { query: "relay policy", rerank: 0 },
+    { query: "relay policy", rerank: null },
     { query: "relay policy", collection: "openclaw-workspace", limit: 0 },
     { query: "relay policy", collection: "openclaw-workspace", limit: 21 },
   ])("refuses invalid request before calling the query pipeline", async (body) => {

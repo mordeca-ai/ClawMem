@@ -15,9 +15,10 @@
  * exercises the composite pool those lanes feed.)
  */
 
-import { describe, it, expect, beforeEach, afterAll } from "bun:test";
+import { describe, it, expect, beforeEach, afterAll, setSystemTime } from "bun:test";
 import { createStore, insertContent, insertDocument, canonicalDocId, type Store } from "../../src/store.ts";
 import { contextSurfacing } from "../../src/hooks/context-surfacing.ts";
+import { getActiveProfile } from "../../src/config.ts";
 import { startServer } from "../../src/server.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
 
@@ -72,6 +73,32 @@ function seedHookFixture() {
   addDoc("x-doc.md", "vortalmid auxiliary reference sheet describing adjacent tooling.", X_VEC);
 }
 
+/**
+ * The hook with its vector limit out of play (vn4rz.37). These tests are about the order of the two
+ * channels, so the vector leg has to be in the pool: with the profile's 900 or 2000 ms (vectorTimeout) a
+ * slow host lost it and the hook fell back to FTS alone. The clock stands still, which holds every
+ * deadline the hook compares it with, and the one timer of that length never ends the race.
+ */
+async function surfaceWithoutVectorLimit(prompt: string): Promise<string> {
+  const { vectorTimeout } = getActiveProfile();
+  const realSetTimeout = globalThis.setTimeout;
+  let held = 0;
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== vectorTimeout) return realSetTimeout(fn, ms, ...rest);
+    held++;
+    return realSetTimeout(() => {}, ms);
+  }) as typeof setTimeout;
+  setSystemTime(new Date());
+  try {
+    const out = await contextSurfacing(store, { prompt });
+    expect(held).toBe(1); // the limit this helper takes out of play is the one the hook set
+    return out.hookSpecificOutput?.additionalContext ?? "";
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    setSystemTime();
+  }
+}
+
 beforeEach(() => {
   store = createStore(":memory:");
   delete Bun.env.CLAWMEM_PROFILE;
@@ -87,8 +114,7 @@ afterAll(() => {
 describe("hook mixed-channel pool (S49.1 U5)", () => {
   it("a weak FTS supplement no longer outranks a strong vector hit in the injected context", async () => {
     seedHookFixture();
-    const out = await contextSurfacing(store, { prompt: PROMPT });
-    const ctx = out.hookSpecificOutput?.additionalContext ?? "";
+    const ctx = await surfaceWithoutVectorLimit(PROMPT);
     expect(ctx).toContain("v-doc.md");
     expect(ctx).toContain("w-doc.md");
     // Pre-fix W carried searchScore 1.0 (vs V's 0.9 cosine) and led the injection.
@@ -120,8 +146,7 @@ describe("hook mixed-channel pool (S49.1 U5)", () => {
     try {
       Bun.env.CLAWMEM_PROFILE = "deep";
       Bun.env.CLAWMEM_RERANK_URL = `http://127.0.0.1:${stub.port}`;
-      const out = await contextSurfacing(store, { prompt: PROMPT });
-      const ctx = out.hookSpecificOutput?.additionalContext ?? "";
+      const ctx = await surfaceWithoutVectorLimit(PROMPT);
       expect(stubHits).toBeGreaterThan(0);
       expect(ctx).toContain("w-doc.md");
       expect(ctx).toContain("v-doc.md");

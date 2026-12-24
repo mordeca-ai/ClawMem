@@ -12,6 +12,7 @@ import {
   type VecDeadlinePool,
 } from "../../src/vec-deadline.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+import { servePort } from "../helpers/serve-port.ts";
 
 /**
  * master-harness-vn4rz.131 — a deadline on the hybrid query's vector legs.
@@ -468,15 +469,12 @@ async function withServe(
 ): Promise<void> {
   writeFileSync(SCAN_LOG, "");
   writeFileSync(LEG_LOG, "");
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
-  const port = probe.port as number;
-  probe.stop(true);
   const proc = Bun.spawn(
-    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", String(port)],
-    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "ignore", stderr: "pipe" },
+    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", "0"],
+    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "pipe", stderr: "pipe" },
   );
   const stderr = new Response(proc.stderr).text();
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await servePort(proc, stderr)}`;
   try {
     // Wait for /health, or for the serve to exit without it (a crash, with its stderr in the
     // message). No deadline: a serve that is merely slow to start under load is still starting.

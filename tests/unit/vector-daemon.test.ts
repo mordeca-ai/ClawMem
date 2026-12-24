@@ -18,6 +18,12 @@ import {
   type VectorDaemonHandle,
 } from "../../src/vector-daemon.ts";
 import { VecReadModelMismatchError, type Store } from "../../src/store.ts";
+import { withinTurns } from "../helpers/loop-turns.ts";
+
+// The largest delay a timer can hold: no IPC limit at all, for the tests whose subject is the daemon's
+// answer (vn4rz.37). With 1000 or 2000 ms a slow host turned a healthy answer into {status:'error'}.
+// withinTurns ends them red when no answer comes; the limit itself is the hung-daemon test's subject.
+const NO_IPC_LIMIT = 2 ** 31 - 1;
 
 let seq = 0;
 // dbPath is only a hash key for the socket path (never created on disk); a random per-run token replaces the recyclable pid (vn4rz.79).
@@ -31,11 +37,12 @@ function fakeStore(): Store {
 // Minimal raw client: send one framed payload, resolve the first newline-terminated response line.
 // Handles write backpressure (a large payload can't be written in one call — resume on `drain`), so
 // the oversized-frame test actually delivers its >256KB. Payloads here are ASCII, so 1 char == 1 byte.
-function rawRequest(sockPath: string, payload: string, timeoutMs = 2000): Promise<string> {
-  return new Promise((resolve, reject) => {
+// A missing answer is counted in turns of the event loop the daemon shares with this test, not in
+// milliseconds (vn4rz.37): the old 2000 ms were a limit on the host, not on the daemon.
+function rawRequest(sockPath: string, payload: string): Promise<string> {
+  return withinTurns("answer from the daemon", new Promise((resolve, reject) => {
     let buf = "";
     let offset = 0;
-    const timer = setTimeout(() => reject(new Error("rawRequest timeout")), timeoutMs);
     const pump = (s: { write(data: string): number }) => {
       while (offset < payload.length) {
         const n = s.write(payload.slice(offset));
@@ -46,18 +53,19 @@ function rawRequest(sockPath: string, payload: string, timeoutMs = 2000): Promis
     Bun.connect({
       unix: sockPath,
       socket: {
-        open(s) { try { pump(s); } catch (e) { clearTimeout(timer); reject(e as Error); } },
+        open(s) { try { pump(s); } catch (e) { reject(e as Error); } },
         drain(s) { try { pump(s); } catch { /* socket closing after a response — ignore */ } },
         data(s, d) {
           buf += d.toString();
           const nl = buf.indexOf("\n");
-          if (nl >= 0) { clearTimeout(timer); resolve(buf.slice(0, nl)); s.end(); }
+          if (nl >= 0) { resolve(buf.slice(0, nl)); s.end(); }
         },
-        error(_s, e) { clearTimeout(timer); reject(e); },
-        connectError(_s, e) { clearTimeout(timer); reject(e); },
+        error(_s, e) { reject(e); },
+        connectError(_s, e) { reject(e); },
+        close() { reject(new Error("the daemon closed the connection without an answer")); },
       },
-    }).catch((e) => { clearTimeout(timer); reject(e); });
-  });
+    }).catch(reject);
+  }));
 }
 
 // A misbehaving fake daemon: bind a raw listener and react to the client's request with `onData`
@@ -165,7 +173,7 @@ describe("daemonVecMatch (hook client fail-open classification)", () => {
   test("live daemon → {status:'ok'} carrying the hits", async () => {
     const store = fakeStore();
     handle = await startVectorDaemon(store, () => {}, async () => [{ hash_seq: "h_0", distance: 0.2 }]);
-    const out = await daemonVecMatch(store.dbPath, { query: "q", model: "m", limit: 5 }, 1000);
+    const out = await withinTurns("answer", daemonVecMatch(store.dbPath, { query: "q", model: "m", limit: 5 }, NO_IPC_LIMIT));
     expect(out.status).toBe("ok");
     if (out.status === "ok") expect(out.results).toEqual([{ hash_seq: "h_0", distance: 0.2 }]);
   });
@@ -177,9 +185,9 @@ describe("daemonVecMatch (hook client fail-open classification)", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     handle = await startVectorDaemon(store, () => {}, async () => { signalStarted(); await gate; return []; });
-    const first = daemonVecMatch(store.dbPath, { query: "a", model: "m", limit: 5 }, 2000);
+    const first = daemonVecMatch(store.dbPath, { query: "a", model: "m", limit: 5 }, NO_IPC_LIMIT);
     await started;
-    const second = await daemonVecMatch(store.dbPath, { query: "b", model: "m", limit: 5 }, 2000);
+    const second = await withinTurns("answer", daemonVecMatch(store.dbPath, { query: "b", model: "m", limit: 5 }, NO_IPC_LIMIT));
     expect(second.status).toBe("busy");
     release();
     await first;

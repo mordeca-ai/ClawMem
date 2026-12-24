@@ -55,6 +55,8 @@ export type QueryHandler = (
   sessionId?: string,
   /** `performance.now()` when the request arrived: the origin of CLAWMEM_QUERY_BUDGET_MS (vn4rz.134). */
   arrivedAt?: number,
+  /** `false` leaves the reranker out: the answer is in fusion order (master-harness-vn4rz.37). */
+  rerank?: boolean,
 ) => Promise<QueryJsonHit[] | DegradedQueryResponse>;
 
 /**
@@ -969,7 +971,7 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
       // The full CLI query pipeline is supplied only by `clawmem serve`. Direct users of
       // startServer retain the existing REST surface without a misleading hybrid alias.
       if (isQuery && queryHandler) {
-        const body = await parseBody<{ query?: unknown; collection?: unknown; limit?: unknown; session_id?: unknown }>(req);
+        const body = await parseBody<{ query?: unknown; collection?: unknown; limit?: unknown; session_id?: unknown; rerank?: unknown }>(req);
         // `collection` and `session_id` are OPTIONAL (absent => unscoped / no session), but
         // when present they must be a bare name: the same charset guard for both.
         if (!body || typeof body.query !== "string" || !body.query.trim() || body.query.length > QUERY_MAX_CHARS ||
@@ -978,8 +980,9 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
             (body.session_id !== undefined &&
               (typeof body.session_id !== "string" || body.session_id.length > QUERY_SESSION_ID_MAX ||
                 !QUERY_NAME_RE.test(body.session_id))) ||
+            (body.rerank !== undefined && typeof body.rerank !== "boolean") ||
             (body.limit !== undefined && (!Number.isInteger(body.limit) || (body.limit as number) < 1 || (body.limit as number) > 20))) {
-          return jsonError("query, collection, session_id, or limit is invalid");
+          return jsonError("query, collection, session_id, rerank, or limit is invalid");
         }
         try {
           return jsonResponse(await queryHandler(
@@ -988,6 +991,7 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
             body.limit as number | undefined ?? 3,
             body.session_id as string | undefined,
             arrivedAt,
+            body.rerank as boolean | undefined,
           ));
         } catch (err: any) {
           if (err instanceof QueryRequestError) {

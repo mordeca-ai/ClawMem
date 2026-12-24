@@ -73,7 +73,7 @@ import { vecLegParallelism, runVecLegs, createWorkerLegPool, runVecLegsOverlappe
 import { residentScopeCapBytes, scopedScanEnabled, vecScopeScanStats } from "./vec-scope-scan.ts";
 import { QueryTimer, queryTimingEnabled } from "./query-timing.ts";
 import { ftsVecOverlapEnabled, runVecStageWithDeadline, VecDeadlineLegs, vecDeadlineMs, type VecDegradedReason } from "./vec-deadline.ts";
-import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, submitWithBudget, withinBudget } from "./query-budget.ts";
+import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, queryBudgetTestGraceMs, submitWithBudget, withinBudget } from "./query-budget.ts";
 import { FtsLegs } from "./fts-legs.ts";
 import type { ScopedLegResult } from "./vec-legs.ts";
 import { splitDocument } from "./splitter.ts";
@@ -1656,12 +1656,14 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       "min-score": { type: "string", default: "0" },
       // See cmdVsearch: opt-in only, default exit code unchanged.
       "fail-on-empty": { type: "boolean", default: false },
+      // Fusion order, no call to the reranker (vn4rz.37).
+      "no-rerank": { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
 
   const query = positionals.join(" ");
-  if (!query) die("Usage: clawmem query <query> [--fail-on-empty]");
+  if (!query) die("Usage: clawmem query <query> [--no-rerank] [--fail-on-empty]");
 
   // CLAWMEM_QUERY_TIMING=1 prints a per-stage breakdown to stderr (vn4rz.97); off by default.
   const timer = new QueryTimer(queryTimingEnabled());
@@ -1703,7 +1705,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   // still runs (vn4rz.135 F6). Only a cut, or a budget that is spent, skips later stages.
   let ftsShed = false;
   const budgetedFts = async (q: string): Promise<SearchResult[]> => {
-    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs());
+    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs(), expire => budget!.onDeferredExpiry(expire));
     if (r.status === "ok") return r.results;
     if (r.status === "failed") {
       // A worker that died or could not open the vault: the answer is the one the main thread
@@ -1773,6 +1775,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       after: pool => {
         if (scopeId) pool.releaseScoped();
       },
+      onOriginalLeg: () => budget?.stageStarted("vec_leg"), // a no-op outside the r4qjk.794 test seam
     });
     if (!vecDeadlineLegsServed) {
       vecDeadlineLegs?.close();
@@ -2046,7 +2049,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
         throw e;
       }
     }),
-    { rerankCap: RERANK_CAP }
+    { rerankCap: RERANK_CAP, skipRerank: !!values["no-rerank"] }
   );
   endFuse();
   if (budget) {
@@ -2508,6 +2511,7 @@ async function cmdServe(args: string[]) {
     budget?: QueryBudget,
     outcome: QueryOutcome = {},
     arrivedAt?: number,
+    rerank: boolean = true,
   ) => {
     // master-harness-vn4rz.123: validate the scope HERE. cmdQuery reports an unknown
     // collection through die() -> process.exit(1), which is right for the CLI and fatal for
@@ -2533,6 +2537,7 @@ async function cmdServe(args: string[]) {
       // never a cmdQuery option.
       const args = ["-n", String(limit), "--json"];
       if (collection !== undefined) args.push("-c", collection);
+      if (!rerank) args.push("--no-rerank");
       const hits = await cmdQuery([...args, "--", query], false, outcome, budget, arrivedAt);
       return outcome.degraded ? { degraded: true as const, degraded_reason: outcome.degraded, hits } : hits;
     } finally {
@@ -2542,11 +2547,11 @@ async function cmdServe(args: string[]) {
       }
     }
   };
-  const queryHandler = (query: string, collection: string | undefined, limit: number, sessionId?: string, arrivedAt?: number) => {
+  const queryHandler = (query: string, collection: string | undefined, limit: number, sessionId?: string, arrivedAt?: number, rerank?: boolean) => {
     // vn4rz.134: the budget starts at arrival, before the queue wait below.
     const budget = QueryBudget.fromEnv(arrivedAt);
     if (!budget) {
-      const run = queryQueue.then(() => runQuery(query, collection, limit, sessionId, undefined, {}, arrivedAt));
+      const run = queryQueue.then(() => runQuery(query, collection, limit, sessionId, undefined, {}, arrivedAt, rerank));
       queryQueue = run.then(() => undefined, () => undefined);
       return run;
     }
@@ -2555,8 +2560,9 @@ async function cmdServe(args: string[]) {
     const outcome: QueryOutcome = {};
     const { result, tail } = submitWithBudget<Budgeted>({
       budget,
+      graceMs: queryBudgetTestGraceMs(), // undefined outside tests: the constant grace
       queue: queryQueue,
-      run: () => runQuery(query, collection, limit, sessionId, budget, outcome, arrivedAt),
+      run: () => runQuery(query, collection, limit, sessionId, budget, outcome, arrivedAt, rerank),
       grace: async () => {
         // The pipeline ran but a stage that cannot be cut holds it. This is the request's one
         // timing row: the pipeline's own emit is a no-op once this timer has emitted.
@@ -5336,7 +5342,7 @@ ${c.bold}Indexing:${c.reset}
 ${c.bold}Search:${c.reset}
   clawmem search <query> [-n N] [-c col[,col]]   BM25 keyword search
   clawmem vsearch <query> [-n N] [-c col[,col]] [--fail-on-empty]  Vector similarity
-  clawmem query <query> [-n N] [-c col[,col]] [--fail-on-empty]    Hybrid + rerank (best)
+  clawmem query <query> [-n N] [-c col[,col]] [--no-rerank] [--fail-on-empty]  Hybrid + rerank (best)
     -c/--collection fences retrieval to the named collection(s). Without it,
     a session focus (clawmem focus set <collection>) auto-scopes to that
     collection when the focus topic names one.
@@ -5404,6 +5410,7 @@ ${c.bold}Options:${c.reset}
   --force-geometry     Override a failing embed geometry-canary preflight
   --recalibrate-canary Replace the stored canary baseline (first-healthy otherwise)
   --lenient            embed: exit 0 even when some fragments failed (back-compat)
+  --no-rerank          query: fusion order, the reranker is not called
   --fail-on-empty      vsearch/query: exit 2 when the search returns zero results
                        (opt-in; the default stays exit 0 so existing callers under
                        'set -e' are unaffected)
