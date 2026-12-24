@@ -604,12 +604,19 @@ describe("pgSearchVec widens hnsw.ef_search on the ann-scan transaction only", (
 /** An embedder that reports being down: no embedding at all. */
 const deadEmbedder: PgVecEmbedder = { async embed() { return null; } };
 
-/** An embedder that takes `ms` to answer — used to burn the wall-clock budget. */
-function slowEmbedder(model: string, ms: number): PgVecEmbedder {
+/**
+ * An embedder that takes `ms` to answer on a clock that nothing else moves — used to burn the budget.
+ * On the real clock a slow host spent the 5 ms in the fence, before the embed leg (vn4rz.37).
+ */
+function slowEmbedder(model: string, ms: number): { embedder: PgVecEmbedder; now: () => number } {
+  let clock = 0;
   return {
-    async embed() {
-      await new Promise(r => setTimeout(r, ms));
-      return { embedding: [0.1, 0.2], model };
+    now: () => clock,
+    embedder: {
+      async embed() {
+        clock += ms;
+        return { embedding: [0.1, 0.2], model };
+      },
     },
   };
 }
@@ -659,7 +666,7 @@ describe("pgSearchVecDetailed — degraded reasons are distinguishable", () => {
   it("budget-exhausted-pre-sql: the budget went to the embed round trip", async () => {
     const c = searchClient({ storedModels: ["embeddinggemma"], rows: [row()] });
     const out = await pgSearchVecDetailed(c, "hello", {
-      embedder: slowEmbedder("embeddinggemma", 25),
+      ...slowEmbedder("embeddinggemma", 25),
       timeoutMs: 5,
     });
     expect(out.degraded).toBe(true);
