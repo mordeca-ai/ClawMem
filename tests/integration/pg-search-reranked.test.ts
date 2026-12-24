@@ -353,23 +353,33 @@ d("PG reranked read path", () => {
   });
 
   it("LIVE A4: a slow-but-COMPLETING vec leg leaves the fts arm only what remains", async () => {
+    // The vec leg takes 3900 of 5000 ms on an injected clock that nothing else moves. With a real
+    // pause and a real 1000 ms deadline a loaded host spent the rest itself, and the fts arm was
+    // lost (vec-only at 1738 ms, master-harness-vn4rz.37). Postgres still gets its normal bounds.
     const seen: string[] = [];
-    const deadlineMs = 1000;
-    const out = await withSchema((c) =>
-      pgSearchRerankedDetailed(slowAnnClient(c, 0.3, seen), "zebrafish", {
+    let clock = 0;
+    const deadlineMs = 5000;
+    const out = await withSchema((c) => {
+      const real = slowAnnClient(c, 0, seen);
+      const slow: typeof real = {
+        async query(text: string, values?: unknown[]) {
+          const answer = await real.query(text, values);
+          if (text.includes("<=>")) clock = 3900;
+          return answer as never;
+        },
+      };
+      return pgSearchRerankedDetailed(slow, "zebrafish", {
         collections: "research",
         embedder,
         deadlineMs,
-      }),
-    );
+        now: () => clock,
+      });
+    });
     expect(out.hybrid.arms).toBe("vec+fts");
-    console.error(`[pg-search-reranked] A4 slow-but-completing took ${Math.round(out.timings.totalMs)} ms (deadline ${deadlineMs} ms)`);
     const lastVec = seen.reduce((acc, t, i) => (t.includes("<=>") ? i : acc), -1);
-    const ftsBounds = stmtBounds(seen.slice(lastVec + 1));
-    expect(ftsBounds).toHaveLength(1);
-    // Not the 1200 ms default: at most the deadline minus the 300 ms sleep.
-    expect(ftsBounds[0]!).toBeLessThanOrEqual(deadlineMs - 300);
-    expect(ftsBounds[0]!).toBeGreaterThan(0);
+    expect(lastVec).toBeGreaterThanOrEqual(0);
+    // What the vec leg left over, not the 1200 ms default.
+    expect(stmtBounds(seen.slice(lastVec + 1))).toEqual([1100]);
   });
 
   it("LIVE A4: the hybrid itself honours deadlineAt against a 5 s vec leg (no throw)", async () => {
