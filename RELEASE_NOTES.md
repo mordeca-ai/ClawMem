@@ -4,6 +4,16 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.101 — a collection can be closed
+
+`clawmem collection close <name>` closes a collection: searches leave it out, and naming it is refused (exit 3, or `403` from `clawmem serve`). `clawmem collection open <name>` takes that back. A caller with a gate of its own opens it for its own process with `CLAWMEM_OPEN_COLLECTIONS=<name>`. The marker is a row in the index and is read on every search, so nothing has to restart, but a server from before this version never learns of it: restart those first. Commands and routes that print stored text by another way refuse while anything is closed, and so does every MCP tool. With nothing closed, the output is the same as before. See [closed collections](docs/reference/cli.md#closed-collections).
+
+- Vector search without `-c` compares every open vector while something is closed, so a mostly closed index still gives the full number of hits.
+- The list of commands, hooks, routes and MCP tools in the tests comes from the code. A new one without a rule fails.
+- tests/unit/closed-collections.test.ts, closed-collections-search.test.ts and closed-collections-service.test.ts plant one session in every place that could show it, and look for it in the raw output of the real CLI, service and MCP server.
+
+---
+
 ## v0.36.100 — a query can leave the reranker out
 
 `clawmem query --no-rerank` and `POST /query` with `"rerank": false` answer in fusion order (word search and vectors, RRF) and never call the reranker. Use it where the reranker's GPU must stay free, or where its answer would come too late. Without the option nothing changes. `rerank` must be a boolean: anything else gets 400. An older server ignores the field and reranks, so update the server before the callers.

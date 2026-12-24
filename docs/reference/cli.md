@@ -17,6 +17,8 @@ clawmem collection add <path> --name <name>   # Add a collection
 clawmem collection list                        # List all collections
 clawmem collection remove <name>               # Forget the collection in config.yaml
                                                 # (does NOT delete indexed rows)
+clawmem collection close <name>                # Close it: searches leave it out (see below)
+clawmem collection open <name>                 # Take that back
 ```
 
 `collection remove` only edits `config.yaml` so the collection stops being re-scanned —
@@ -25,6 +27,35 @@ collection-level hard delete: as of v0.30.0 **ClawMem physically deletes no docu
 on any path** (the fork's former `collection purge` verb, master-harness-t5i0, was
 retired at the v0.36 sync for the same reason). Retire unwanted rows with
 `memory_forget` or a lifecycle sweep; reclaim disk space out-of-band on the SQLite file.
+
+### Closed collections
+
+Close a collection when only callers with a gate of their own may read it, for example session transcripts.
+
+```bash
+clawmem collection close transcripts
+CLAWMEM_OPEN_COLLECTIONS=transcripts clawmem search "ferry timetable"   # open for this one call
+```
+
+The marker is a row in the index, so every program that opens the index sees it, whatever config it uses. Removing or re-adding the collection does not touch it. It is read on every search: running services and MCP servers need no restart. If it cannot be read, the search is refused.
+
+While a collection is closed:
+
+| Way in | Answer |
+|---|---|
+| `search`, `vsearch`, `query`, `list`, `consolidate`, `lifecycle search`, `sweep --dry-run` and `restore --query`, `surface` | Leaves its documents out. The searches still return the full number of hits, and one line on stderr names what was left out. |
+| Any of them naming it with `-c`, `--collection` or the session focus, alone or in a list | Refused, exit 3. |
+| `log`, `budget`, `reflect`, `profile`, `eval`, `hook context-surfacing` | Refused, exit 3, whichever collection is closed. |
+| `diary read`, `causal-audit`, `migrate` | Refused when `_clawmem` is closed. They read no other collection. |
+| `clawmem mcp` | Does not start. A running server refuses every tool call. |
+| `clawmem serve` | `POST /query` leaves it out, and answers `403` when it is named. See [closed collections in the REST API](rest-api.md#closed-collections). |
+| `update`, `embed`, `reindex`, `backup`, `watch`, `doctor` and the rest | Run as before. Their logs do not name its files. |
+
+`CLAWMEM_OPEN_COLLECTIONS` is a comma-separated list of names, spelled exactly as in the index. A name that does not exist gives a warning and changes nothing else. Set it only for a caller that decides for itself who may read the text, and never in a shell profile.
+
+Closing hides documents from ClawMem's own ways in. The index file, the collection's folder and a Postgres copy stay readable to whoever could read them before. Documents that ClawMem wrote earlier from the closed text, such as handoffs in `_clawmem`, stay open until you close `_clawmem` too.
+
+`vsearch` and `query` without `-c` then read the vectors of the open collections once per command and compare all of them. `clawmem vec-compact` keeps that read small.
 
 ## Indexing
 
@@ -408,6 +439,7 @@ The session ID is resolved from `--session-id <id>`, then `CLAUDE_CODE_SESSION_I
 | `CLAWMEM_PROFILE` | `balanced` | Performance profile: `speed` (BM25 only), `balanced` (BM25+vector), `deep` (BM25+vector+expansion+reranking) |
 | `CLAWMEM_VAULTS` | — | JSON map of vault name to SQLite path |
 | `CLAWMEM_API_TOKEN` | — | Bearer token for REST API auth |
+| `CLAWMEM_OPEN_COLLECTIONS` | — | Comma-separated [closed collections](#closed-collections) that this process may read. Unset → none |
 | `CLAWMEM_SERVE_ROUTES` | — | Allowlist of the routes `clawmem serve` answers, e.g. `POST /query,GET /health`. Unset → all |
 | `CLAWMEM_ENABLE_AMEM` | enabled | A-MEM note construction during indexing |
 | `CLAWMEM_ENABLE_CONSOLIDATION` | disabled | Background consolidation worker (light lane, 5-min interval). **v0.8.2:** every tick wraps in a `worker_leases` row (`light-consolidation` key) so dual-host (`clawmem watch` + `clawmem mcp`) is safe. Hosted by either `cmdWatch` (canonical, long-lived) or `cmdMcp` (per-session fallback). |
