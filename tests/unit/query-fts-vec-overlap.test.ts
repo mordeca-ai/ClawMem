@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, expandQueryCacheKey } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
+import { QUERY_BUDGET_MAX_MS } from "../../src/query-budget.ts";
 import { ftsVecOverlapEnabled } from "../../src/vec-deadline.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
 import { servePort } from "../helpers/serve-port.ts";
@@ -280,9 +281,14 @@ describe("FTS beside the original vector leg (vn4rz.150)", () => {
   });
 
   test("b: FTS cut by the budget while the vector leg finished in time: the vector hits stay, the reply is degraded", async () => {
+    // The budget's clock starts when the vector leg has its hits, and there is no grace answer
+    // (vn4rz.37): from arrival, a slow host spent the budget before the leg was done. Without the
+    // overlap the clock never starts, FTS sits out its stall and fts_cut is 0.
     await withServe(
       {
         CLAWMEM_QUERY_BUDGET_MS: "2500",
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec_leg",
+        CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS: String(QUERY_BUDGET_MAX_MS),
         CLAWMEM_QUERY_VEC_DEADLINE_MS: "7000",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS: "9000",
       },

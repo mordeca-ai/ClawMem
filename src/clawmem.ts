@@ -73,7 +73,7 @@ import { vecLegParallelism, runVecLegs, createWorkerLegPool, runVecLegsOverlappe
 import { residentScopeCapBytes, scopedScanEnabled, vecScopeScanStats } from "./vec-scope-scan.ts";
 import { QueryTimer, queryTimingEnabled } from "./query-timing.ts";
 import { ftsVecOverlapEnabled, runVecStageWithDeadline, VecDeadlineLegs, vecDeadlineMs, type VecDegradedReason } from "./vec-deadline.ts";
-import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, submitWithBudget, withinBudget } from "./query-budget.ts";
+import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, queryBudgetTestGraceMs, submitWithBudget, withinBudget } from "./query-budget.ts";
 import { FtsLegs } from "./fts-legs.ts";
 import type { ScopedLegResult } from "./vec-legs.ts";
 import { splitDocument } from "./splitter.ts";
@@ -1705,7 +1705,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   // still runs (vn4rz.135 F6). Only a cut, or a budget that is spent, skips later stages.
   let ftsShed = false;
   const budgetedFts = async (q: string): Promise<SearchResult[]> => {
-    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs());
+    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs(), expire => budget!.onDeferredExpiry(expire));
     if (r.status === "ok") return r.results;
     if (r.status === "failed") {
       // A worker that died or could not open the vault: the answer is the one the main thread
@@ -1775,6 +1775,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       after: pool => {
         if (scopeId) pool.releaseScoped();
       },
+      onOriginalLeg: () => budget?.stageStarted("vec_leg"), // a no-op outside the r4qjk.794 test seam
     });
     if (!vecDeadlineLegsServed) {
       vecDeadlineLegs?.close();
@@ -2559,6 +2560,7 @@ async function cmdServe(args: string[]) {
     const outcome: QueryOutcome = {};
     const { result, tail } = submitWithBudget<Budgeted>({
       budget,
+      graceMs: queryBudgetTestGraceMs(), // undefined outside tests: the constant grace
       queue: queryQueue,
       run: () => runQuery(query, collection, limit, sessionId, budget, outcome, arrivedAt, rerank),
       grace: async () => {

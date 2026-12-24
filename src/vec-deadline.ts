@@ -170,6 +170,8 @@ export interface VecDeadlineStageOpts<E, R> {
   warm: number;
   /** Runs after the legs settle on a pool that survived them. */
   after?: (pool: VecDeadlinePool) => void;
+  /** Runs when the original query's leg has its results (the query budget's test clock). */
+  onOriginalLeg?: () => void;
 }
 
 export interface VecDeadlineStageResult<E, R> {
@@ -208,6 +210,7 @@ export async function runVecStageWithDeadline<E, R>(
             (r) => {
               firstLeg = r;
               firstLegDone = true;
+              opts.onOriginalLeg?.();
             },
             () => {},
           );
