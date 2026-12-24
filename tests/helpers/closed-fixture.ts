@@ -40,9 +40,31 @@ export type Seed = {
   vector?: boolean;
 };
 
-export function seedDoc(store: Store, d: Seed): { id: number; hash: string } {
+/** The day the recorded output belongs to. */
+export const GOLDEN_DAY = Date.UTC(2026, 11, 20);
+
+/** Run `fn` with the clock at `ms`: a profile takes only the progress notes of its last 7 days. */
+function atTime<T>(ms: number, fn: () => T): T {
+  const RealDate = Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args: unknown[]) {
+      // @ts-expect-error the overloads of Date take any of these
+      super(...(args.length === 0 ? [ms] : args));
+    }
+    static override now(): number {
+      return ms;
+    }
+  } as DateConstructor;
+  try {
+    return fn();
+  } finally {
+    globalThis.Date = RealDate;
+  }
+}
+
+export function seedDoc(store: Store, d: Seed, day: number = GOLDEN_DAY): { id: number; hash: string } {
   const hash = hashContent(d.body);
-  const at = new Date(Date.UTC(2026, 11, 20) - (d.daysOld ?? 0) * 86_400_000).toISOString();
+  const at = new Date(day - (d.daysOld ?? 0) * 86_400_000).toISOString();
   store.insertContent(hash, d.body, at);
   store.insertDocument(d.collection, d.path, d.title, hash, at, at);
   const { id } = store.db
@@ -113,7 +135,17 @@ export function writeConfig(root: string, collections: string[]): void {
   writeFileSync(join(root, "config", "config.yaml"), lines.join("\n"));
 }
 
-export function buildFixture(root: string, embedUrl: string): Fixture {
+/**
+ * `day` is when the newest document was written: yesterday, because several commands show only the
+ * last days. The recorded output needs GOLDEN_DAY.
+ */
+export function buildFixture(
+  root: string,
+  embedUrl: string,
+  day: number = Date.now() - 86_400_000,
+): Fixture {
+  const now = new Date(day).toISOString();
+  const seed = (d: Seed) => seedDoc(store, d, day);
   for (const dir of ["home", "sessions", "files", "run"])
     mkdirSync(join(root, dir), { recursive: true });
   writeConfig(root, ["docs", "notes", CLOSED]);
@@ -134,7 +166,7 @@ export function buildFixture(root: string, embedUrl: string): Fixture {
   // The same text in an open and in the closed collection: only the open path may show.
   const twin = `# Shared page\n\n${QUERY} for the shared page\n`;
   open.push({ collection: "docs", path: "shared-page.md", title: "Shared page", body: twin });
-  for (const d of open) seedDoc(store, d);
+  for (const d of open) seed(d);
 
   const planted = (path: string, extra: Partial<Seed>, words = ""): Seed => ({
     collection: CLOSED,
@@ -143,11 +175,11 @@ export function buildFixture(root: string, embedUrl: string): Fixture {
     body: `# Wumpletitle ${path}\n\n${`${QUERY} `.repeat(6)}\nzorblatt spoke about the ${path} ${words}\n`,
     ...extra,
   });
-  const main = seedDoc(store, planted("session", { type: "decision" }));
+  const main = seed(planted("session", { type: "decision" }));
   const types = ["handoff", "antipattern", "preference", "problem", "deductive", "hub", "progress"];
-  for (const type of types) seedDoc(store, planted(type, { type }));
-  seedDoc(store, planted("review", { reviewBy: "2026-01-05" }));
-  seedDoc(store, planted("old", { daysOld: 400 }));
+  for (const type of types) seed(planted(type, { type }));
+  seed(planted("review", { reviewBy: "2026-01-05" }));
+  seed(planted("old", { daysOld: 400 }));
   const pair = "alpha bravo charlie delta echoes foxtrot golfing hotel india juliet";
   const weak = planted(
     "weak",
@@ -159,22 +191,21 @@ export function buildFixture(root: string, embedUrl: string): Fixture {
     { confidence: 0.9, title: "Wumpletitle quintessor borogove mimsy" },
     pair,
   );
-  seedDoc(store, weak);
-  seedDoc(store, { ...kept, body: `${kept.body}once more\n` });
-  const archived = seedDoc(store, planted("archived", {}, "attic"));
+  seed(weak);
+  seed({ ...kept, body: `${kept.body}once more\n` });
+  const archived = seed(planted("archived", {}, "attic"));
   store.archiveDocuments([archived.id]);
   store.insertDocument(
     CLOSED,
     "plantedpath-shared.md",
     "Wumpletitle shared",
     hashContent(twin),
-    "2026-12-20T00:00:00.000Z",
-    "2026-12-20T00:00:00.000Z",
+    now,
+    now,
   );
   // Not embedded yet, so `embed` names it in its log.
-  seedDoc(store, planted("pending", { vector: false }));
+  seed(planted("pending", { vector: false }));
 
-  const now = "2026-12-20T00:00:00.000Z";
   store.insertSession("plantedpath-log", now, "host");
   store.updateSession("plantedpath-log", {
     endedAt: now,
@@ -216,7 +247,7 @@ export function buildFixture(root: string, embedUrl: string): Fixture {
     )
     .run();
   // Built while the collection was open: the stored profile quotes it.
-  updateProfile(store);
+  atTime(day + 86_400_000, () => updateProfile(store));
   store.saveMemory({
     collection: "_clawmem",
     path: "diary/one.md",

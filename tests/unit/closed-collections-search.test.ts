@@ -26,6 +26,7 @@ import {
   CLOSED,
   EMBED_DIM,
   EMBED_MODEL,
+  GOLDEN_DAY,
   mark,
   plantedIn,
   postQuery,
@@ -58,7 +59,7 @@ const fakeLlm = {
 
 beforeAll(() => {
   embed = startFakeEmbedServer({ dim: EMBED_DIM });
-  plain = buildFixture(join(ROOT, "plain"), embed.url);
+  plain = buildFixture(join(ROOT, "plain"), embed.url, GOLDEN_DAY);
   setDefaultLlamaCpp(fakeLlm);
 });
 afterAll(() => {
