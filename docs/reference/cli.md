@@ -37,7 +37,11 @@ clawmem collection close transcripts
 CLAWMEM_OPEN_COLLECTIONS=transcripts clawmem search "ferry timetable"   # open for this one call
 ```
 
-The marker is a row in the index, so every program that opens the index sees it, whatever config it uses. Removing or re-adding the collection does not touch it. It is read on every search: running services and MCP servers need no restart. If it cannot be read, the search is refused.
+The marker is a row in the index, so every program that opens the index sees it, whatever config it uses. Removing or re-adding the collection does not touch it. It is read on every search: running services and MCP servers need no restart. If it cannot be read, the search is refused. An index from before v0.21.0, without the table `vault_flags`, has nothing closed.
+
+Upper and lower case make no difference: `Transcripts` is the same collection as `transcripts`. The marker also holds the collection's folder. `collection add` and `bootstrap` refuse (exit 3) to register that folder, a folder inside it or one that contains it under another name. A collection closed without a registered folder has no such check; close it again once the folder is registered.
+
+`collection close` rebuilds the stored user profile without the closed text. If that fails, the command exits 1 and says so: the collection is closed, and closing it again repeats the rebuild. The profile and the `CLAUDE.md` files of `update-context` are read by everybody, so they leave out every closed collection, also when `CLAWMEM_OPEN_COLLECTIONS` opens it for the process that writes them. While anything is closed, `update-context` writes no session summaries. It does not clean up a file it wrote before.
 
 While a collection is closed:
 
@@ -49,13 +53,13 @@ While a collection is closed:
 | `diary read`, `causal-audit`, `migrate` | Refused when `_clawmem` is closed. They read no other collection. |
 | `clawmem mcp` | Does not start. A running server refuses every tool call. |
 | `clawmem serve` | `POST /query` leaves it out, and answers `403` when it is named. See [closed collections in the REST API](rest-api.md#closed-collections). |
-| `update`, `embed`, `reindex`, `backup`, `watch`, `doctor` and the rest | Run as before. Their logs do not name its files. |
+| `update`, `embed`, `reindex`, `backup`, `watch`, `doctor` and the rest | Run as before. Their logs do not name its files, and a frontmatter error gives only its line and column. |
 
 `CLAWMEM_OPEN_COLLECTIONS` is a comma-separated list of names, spelled exactly as in the index. A name that does not exist gives a warning and changes nothing else. Set it only for a caller that decides for itself who may read the text, and never in a shell profile.
 
 Closing hides documents from ClawMem's own ways in. The index file, the collection's folder and a Postgres copy stay readable to whoever could read them before. Documents that ClawMem wrote earlier from the closed text, such as handoffs in `_clawmem`, stay open until you close `_clawmem` too.
 
-`vsearch` and `query` without `-c` then read the vectors of the open collections once per command and compare all of them. `clawmem vec-compact` keeps that read small.
+While something is closed, `vsearch` and `query` without `-c` read the vectors of the open collections once per command and compare all of them. `clawmem vec-compact` keeps that read small. Measured on a vault with about 91,000 open fragments, such a search needs 0.7 to 1.4 GB of memory at its peak.
 
 ## Indexing
 
