@@ -84,6 +84,7 @@ describe.each(SETTINGS)("5+7: POST /query with %s", (_name, env) => {
   });
 
   test("named, or by the focus of a session: 403, and the service lives on", async () => {
+    mark(f, true);
     for (const body of [{ collection: CLOSED }, { collection: "Monchujo" }, { session_id: FOCUS_SESSION }]) {
       const refused = await ask(body);
       expect(refused.status, refused.text).toBe(403);
@@ -97,6 +98,7 @@ describe.each(SETTINGS)("5+7: POST /query with %s", (_name, env) => {
   });
 
   test("a marker that cannot be read refuses, and the service lives on", async () => {
+    mark(f, true);
     const store = createStore(f.db);
     store.db.exec("ALTER TABLE vault_flags RENAME COLUMN flag TO other");
     expect((await ask()).status).toBe(403);
