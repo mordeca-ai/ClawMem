@@ -51,6 +51,7 @@ import {
   startHeavyMaintenanceWorker,
 } from "./maintenance.ts";
 import { listVaults, loadVaultConfig } from "./config.ts";
+import { ClosedCollectionError, refuseWhileClosed } from "./closed-collections.ts";
 import { getEntityGraphNeighbors, searchEntities } from "./entity.ts";
 
 // =============================================================================
@@ -269,6 +270,28 @@ export function buildMcpServer(): { server: McpServer; store: Store; closeAllSto
     name: "clawmem",
     version: "0.1.0",
   });
+
+  // Closed collections (4k2sd.2): most tools print stored text by a route of their own, so every call
+  // is refused while anything is closed. Checked per call, so a server that started before the marker
+  // closes too. Wrapped here once: a tool added below cannot miss it.
+  const refuseCall = (vault?: unknown): void => {
+    refuseWhileClosed(store.db, "The ClawMem MCP server");
+    if (typeof vault !== "string" || !vault) return;
+    let named: Store;
+    try { named = getStore(vault); } catch { return; } // unknown vault: the tool says so itself
+    refuseWhileClosed(named.db, "The ClawMem MCP server");
+  };
+  const registerTool = server.registerTool.bind(server) as (...a: any[]) => any;
+  server.registerTool = ((name: string, config: unknown, handler: (...a: any[]) => any) =>
+    registerTool(name, config, async (...args: any[]) => {
+      try {
+        refuseCall(args[0]?.vault);
+      } catch (e) {
+        if (!(e instanceof ClosedCollectionError)) throw e;
+        return { isError: true, content: [{ type: "text" as const, text: e.message }] };
+      }
+      return handler(...args);
+    })) as typeof server.registerTool;
 
   // ---------------------------------------------------------------------------
   // Tool: __IMPORTANT (workflow instructions)
@@ -520,6 +543,7 @@ This is the recommended entry point for ALL memory queries.`,
       mimeType: "text/markdown",
     },
     async (uri, { path }) => {
+      refuseCall();
       const pathStr = Array.isArray(path) ? path.join('/') : (path || '');
       const decodedPath = decodeURIComponent(pathStr);
       const parts = decodedPath.split('/');
@@ -3058,6 +3082,12 @@ This is the recommended entry point for ALL memory queries.`,
 
 export async function startMcpServer(): Promise<void> {
   const { server, store, closeAllStores } = buildMcpServer();
+  try {
+    refuseWhileClosed(store.db, "clawmem mcp");
+  } catch (e) {
+    closeAllStores();
+    throw e;
+  }
 
   // ---------------------------------------------------------------------------
   // Connect

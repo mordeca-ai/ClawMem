@@ -23,7 +23,7 @@ function storeFor(dbPath: string): Store {
  * so a result is the one the main thread would have computed for the same arguments.
  */
 self.onmessage = (ev: MessageEvent) => {
-  const { id, dbPath, warm, query, limit, collections } = ev.data;
+  const { id, dbPath, warm, query, limit, collections, leaveOut } = ev.data;
   try {
     const st = storeFor(dbPath);
     if (warm) {
@@ -34,7 +34,7 @@ self.onmessage = (ev: MessageEvent) => {
     // main thread. A no-op unless CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS is set.
     queryBudgetTestStall(query);
     queryBudgetTestFtsFail(query);
-    self.postMessage({ id, ok: true, results: st.searchFTS(query, limit, undefined, collections) });
+    self.postMessage({ id, ok: true, results: st.searchFTS(query, limit, undefined, collections, undefined, leaveOut) });
   } catch (e) {
     self.postMessage({ id, ok: false, error: e instanceof Error ? e.message : String(e) });
   }

@@ -90,6 +90,20 @@ import {
 } from "./session-focus.ts";
 import { computeCollectionScope, type CollectionScope } from "./collection-scope.ts";
 import {
+  ClosedCollectionError,
+  COMMAND_RULES,
+  HOOK_RULES,
+  leaveOutSql,
+  leftOutOf,
+  markClosed,
+  markedCollections,
+  markOpen,
+  refuseClosedScope,
+  refuseOpenRoutes,
+  refuseWhileClosed,
+  shownPath,
+} from "./closed-collections.ts";
+import {
   resolveExtensionsDirNoOpenClaw,
   printSetupOpenClawHelp,
 } from "./openclaw-paths.ts";
@@ -221,8 +235,30 @@ async function cmdCollectionList() {
     console.log(`  Files:    ${count}`);
     if (col.content_type) console.log(`  Type:     ${col.content_type} (default for frontmatter-less docs)`);
     if (col.update) console.log(`  Update:   ${col.update}`);
+    if (markedCollections(s.db).includes(col.name)) console.log(`  Closed:   yes (searches leave it out)`);
     console.log();
   }
+}
+
+/**
+ * `clawmem collection close|open <name>`: the marker lives in the index, not in the config, so
+ * removing or re-adding the collection keeps it (src/closed-collections.ts).
+ */
+async function cmdCollectionMark(action: "close" | "open", args: string[]) {
+  const name = args[0];
+  if (!name || args.length > 1) die(`Usage: clawmem collection ${action} <name>`);
+  const s = getStore();
+  if (action === "open") {
+    // A typo must not look like success here either.
+    if (!markOpen(s.db, name)) die(`Collection '${name}' is not closed`);
+    console.log(`${c.green}Opened collection '${name}'${c.reset}`);
+    return;
+  }
+  const known = getCollection(name) !== null ||
+    !!s.db.prepare("SELECT 1 FROM documents WHERE collection = ? LIMIT 1").get(name);
+  if (!known) die(`Unknown collection '${name}'. Available: ${collectionsList().map(col => col.name).join(", ")}`);
+  const added = markClosed(s.db, name);
+  console.log(`${c.green}${added ? "Closed" : "Already closed:"} collection '${name}'${c.reset}`);
 }
 
 async function cmdCollectionRemove(args: string[]) {
@@ -753,7 +789,7 @@ export async function runBatchedEmbed(
   // permanent. Any failure → 'failed' so the worklist retries it, bounded by
   // embed_attempts < 3 (attempts were incremented at markEmbedStart).
   for (let docIdx = 0; docIdx < docTasks.length; docIdx++) {
-    const { hash, path, fragments } = docTasks[docIdx]!;
+    const { hash, path, collection, fragments } = docTasks[docIdx]!;
     const stats = perDoc[docIdx]!;
     const mark = async (label: string, fn: () => void) => {
       if (opts.markSafe) await opts.markSafe(label, fn); else fn();
@@ -767,7 +803,7 @@ export async function runBatchedEmbed(
       await mark("markEmbedFailed", () => s.markEmbedFailed(hash, `${stats.fail} fragment(s) failed`, opts.leaseGuard));
     }
     embedded++;
-    console.error(`  [${docIdx + 1}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
+    console.error(`  [${docIdx + 1}/${docTasks.length}] ${shownPath(s.db, collection, basename(path))}: ${stats.ok} ok, ${stats.fail} failed`);
   }
 
   return { embedded, totalFragments, failedFragments, requestCount };
@@ -1233,7 +1269,7 @@ export async function cmdEmbed(args: string[]) {
         // A state MARKER must never kill the run ((f).4) — markSafeGlobal above.
         const markSafe = markSafeGlobal;
         await markSafe("markEmbedStart", () => s.markEmbedStart(hash, leaseGuard));
-        console.error(`  [${docIdx + 1}/${docTasks.length}] ${basename(path)} (${fragments.length} frags)`);
+        console.error(`  [${docIdx + 1}/${docTasks.length}] ${shownPath(s.db, collection, basename(path))} (${fragments.length} frags)`);
 
         for (let seq = 0; seq < fragments.length; seq++) {
           // Abort before each fragment if the lease was reclaimed — bounds any
@@ -1274,7 +1310,7 @@ export async function cmdEmbed(args: string[]) {
           } catch (err) {
             if (err instanceof FatalVectorError) throw err; // dim/model/schema mismatch → abort the whole run
             failedFragments++;
-            console.error(`${c.yellow}Warning: failed to embed fragment ${seq} (${frag.type}) of ${path}: ${err}${c.reset}`);
+            console.error(`${c.yellow}Warning: failed to embed fragment ${seq} (${frag.type}) of ${shownPath(s.db, collection, path)}: ${err}${c.reset}`);
           }
         }
 
@@ -1393,6 +1429,9 @@ async function cmdList(args: string[]) {
 
   const s = getStore();
   const col = values.collection || null;
+  const leaveOut = leftOutOf(s.db, col ? [col] : undefined);
+  noteLeftOut(leaveOut);
+  const closed = leaveOutSql("collection", leaveOut);
 
   const rows = s.db.prepare(`
     SELECT
@@ -1407,10 +1446,10 @@ async function cmdList(args: string[]) {
     FROM documents
     WHERE active = 1
       AND invalidated_at IS NULL
-      AND (? IS NULL OR collection = ?)
+      AND (? IS NULL OR collection = ?)${closed.sql}
     ORDER BY COALESCE(modified_at, created_at) DESC, id DESC
     LIMIT ?
-  `).all(col, col, limit) as {
+  `).all(col, col, ...closed.params, limit) as {
     docid: string;
     title: string | null;
     collection: string;
@@ -1460,17 +1499,27 @@ async function cmdList(args: string[]) {
  * then the environment via resolveEnvSessionId (CLAUDE_CODE_SESSION_ID, which
  * Claude Code injects, then CLAUDE_SESSION_ID, then CLAWMEM_SESSION_ID).
  * Any missing id / unset focus is fail-open (unscoped).
+ *
+ * A closed collection named either way throws ClosedCollectionError before the names are checked:
+ * exit 3 for a command, 403 for `clawmem serve`.
  */
 function resolveCollectionScope(
   flag: string | undefined,
   sessionIdArg: string | undefined,
+  db: Store["db"],
 ): CollectionScope | undefined {
   const knownNames = collectionsList().map(c => c.name);
   const sid = sessionIdArg?.trim() || resolveEnvSessionId();
   const focus = resolveSessionTopic(sid, process.env.CLAWMEM_SESSION_FOCUS);
+  refuseClosedScope(db, flag, focus);
   const result = computeCollectionScope(flag, focus, knownNames);
   if (result && "error" in result) die(result.error);
   return result ?? undefined;
+}
+
+/** The one line a command prints when it leaves something out. */
+function noteLeftOut(leaveOut: readonly string[]): void {
+  if (leaveOut.length > 0) console.error(`[clawmem] left out, closed: ${leaveOut.join(", ")}`);
 }
 
 async function cmdSearch(args: string[]) {
@@ -1492,10 +1541,11 @@ async function cmdSearch(args: string[]) {
   const limit = parseInt(values.num!, 10);
   const minScore = parseFloat(values["min-score"]!);
 
-  const scope = resolveCollectionScope(values.collection, undefined);
+  const scope = resolveCollectionScope(values.collection, undefined, s.db);
   if (scope && !values.json) {
     console.log(`${c.dim}[scope: ${scope.collections.join(", ")}${scope.source === "focus" ? " — session focus" : ""}]${c.reset}`);
   }
+  if (!scope) noteLeftOut(leftOutOf(s.db));
 
   const results = s.searchFTS(query, limit * 2, undefined, scope?.collections);
   const enriched = enrichResults(s, results, query);
@@ -1540,11 +1590,6 @@ async function cmdVsearch(args: string[]) {
   const limit = parseInt(values.num!, 10);
   const minScore = parseFloat(values["min-score"]!);
 
-  const scope = resolveCollectionScope(values.collection, undefined);
-  if (scope && !values.json) {
-    console.log(`${c.dim}[scope: ${scope.collections.join(", ")}${scope.source === "focus" ? " — session focus" : ""}]${c.reset}`);
-  }
-
   // vn4rz.116: vsearch writes nothing (searchVec embeds the query and reads; enrichResults and
   // applyCompositeScoring without a co-activation fn only SELECT), so it opens the index
   // READ-ONLY (~4ms) instead of the writable store (~90ms: initializeDatabase DDL + migration
@@ -1555,6 +1600,12 @@ async function cmdVsearch(args: string[]) {
   let ro: Store | null = null;
   try { ro = createStore(getDefaultDbPath(), { readonly: true }); } catch { ro = null; }
   const s = ro ?? getStore();
+
+  const scope = resolveCollectionScope(values.collection, undefined, s.db);
+  if (scope && !values.json) {
+    console.log(`${c.dim}[scope: ${scope.collections.join(", ")}${scope.source === "focus" ? " — session focus" : ""}]${c.reset}`);
+  }
+  if (!scope) noteLeftOut(leftOutOf(s.db));
 
   const results = await s.searchVec(query, DEFAULT_EMBED_MODEL, limit * 2, undefined, scope?.collections);
   const enriched = enrichResults(s, results, query);
@@ -1582,13 +1633,14 @@ async function cmdVsearch(args: string[]) {
 
 /**
  * vn4rz.100: a read-only store for CLI query legs when the chunk-targeted scoped scan serves
- * `collections` (the scope fits and spans few enough vec0 chunks); null keeps the worker path.
+ * `scope` (it fits and spans few enough vec0 chunks); null keeps the worker path. The scope is the
+ * named collections, or everything but the closed ones (4k2sd.2).
  */
-function openScopedLegStore(collections: string[]): Store | null {
+function openScopedLegStore(scope: { collections?: string[]; leaveOut?: string[] }): Store | null {
   let ro: Store | null = null;
   try {
     ro = createStore(getDefaultDbPath(), { readonly: true, mmapBytes: readScopedMmapBytes() });
-    if (enableVecScopeCache(ro.db) && prepareScopedVecScan(ro.db, { collections }, false)) return ro;
+    if (enableVecScopeCache(ro.db) && prepareScopedVecScan(ro.db, scope, false)) return ro;
   } catch {
     // Fall through: the worker legs cover any failure to open or plan.
   }
@@ -1678,11 +1730,17 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   const limit = parseInt(values.num!, 10);
   const minScore = parseFloat(values["min-score"]!);
 
-  const scope = resolveCollectionScope(values.collection, undefined);
+  const scope = resolveCollectionScope(values.collection, undefined, s.db);
   if (scope && !values.json) {
     console.log(`${c.dim}[scope: ${scope.collections.join(", ")}${scope.source === "focus" ? " — session focus" : ""}]${c.reset}`);
   }
   const scopeCols = scope?.collections;
+  // Closed collections (4k2sd.2): what every leg leaves out, in this process and in the workers. The
+  // open rest is then the vector legs' scope, so they read it once per query as they do a named one.
+  const closed = scope ? [] : leftOutOf(s.db);
+  const leaveOut = closed.length > 0 ? closed : undefined;
+  if (emit) noteLeftOut(closed);
+  const vecScope = scopeCols || leaveOut ? { collections: scopeCols, leaveOut } : undefined;
 
   // Budget-aware retrieval pool (73tb.23): the per-arm pre-fusion fetch must scale with the
   // requested `limit`, mirroring vsearch's `limit*2` oversample, so gold at vector-rank
@@ -1705,7 +1763,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   // still runs (vn4rz.135 F6). Only a cut, or a budget that is spent, skips later stages.
   let ftsShed = false;
   const budgetedFts = async (q: string): Promise<SearchResult[]> => {
-    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs());
+    const r = await getFtsLegs().search(getDefaultDbPath(), q, POOL, scopeCols, budget!.remainingMs(), leaveOut);
     if (r.status === "ok") return r.results;
     if (r.status === "failed") {
       // A worker that died or could not open the vault: the answer is the one the main thread
@@ -1746,7 +1804,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   ) => (async () => {
     // vn4rz.131: the deadline owns the whole stage. Every leg runs in a worker, scoped ones too,
     // and nothing here falls back to the in-process leg. See src/vec-deadline.ts.
-    const scopeId = scopeCols && scopedScanEnabled() ? crypto.randomUUID() : undefined;
+    const scopeId = vecScope && scopedScanEnabled() ? crypto.randomUUID() : undefined;
     const dbPath = getDefaultDbPath();
     let scopeStats: ScopedLegResult["scopeStats"] | undefined;
     let scopedChain: Promise<unknown> = Promise.resolve();
@@ -1758,12 +1816,12 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       expansion: expansionP,
       legsOf: vecLegsOf,
       legOn: pool => q => {
-        const legOpts = { dbPath, model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols,
+        const legOpts = { dbPath, model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols, leaveOut,
           requestId: timer.requestId, legIndex: legIndex++ };
         if (!scopeId) return pool.runLegOn(q, legOpts);
         // One at a time, so the query's legs land on one worker and read the scope once.
         const leg = scopedChain
-          .then(() => pool.runLegScoped(q, { ...legOpts, collections: scopeCols!, scopeId, mmapBytes: readScopedMmapBytes() }))
+          .then(() => pool.runLegScoped(q, { ...legOpts, scopeId, mmapBytes: readScopedMmapBytes() }))
           .then(res => {
             scopeStats = res.scopeStats;
             return res.results;
@@ -1863,7 +1921,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
   };
   const rawInProcessLeg = (q: string) => s.searchVec(q, DEFAULT_EMBED_MODEL, POOL, undefined, scopeCols);
   const inProcessLeg = (q: string) => tracedLocalLeg(() => rawInProcessLeg(q), "in_process");
-  const poolOpts = { dbPath: getDefaultDbPath(), model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols,
+  const poolOpts = { dbPath: getDefaultDbPath(), model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols, leaveOut,
     requestId: timer.requestId };
   let expandedQueries: ExpandedQuery[];
   let vecLegResults: SearchResult[][];
@@ -1912,7 +1970,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
     // instead of a full 1.4 GB vec0 scan per leg per worker. Embeds still overlap.
     const residentBefore = vecScopeScanStats();
     const endPlan = timer.start("scope_plan");
-    const scoped = scopeCols && scopedScanEnabled() ? openScopedLegStore(scopeCols) : null;
+    const scoped = vecScope && scopedScanEnabled() ? openScopedLegStore(vecScope) : null;
     endPlan();
     if (scoped) {
       const scopedLeg = (q: string) => tracedLocalLeg(
@@ -1935,7 +1993,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
               size: legConcurrency,
               warm: async () => {
                 await new Promise(resolve => setTimeout(resolve, 0));
-                await timer.time("scope_load", () => prewarmScopedVecScan(scoped.db, scoped.dbPath, { collections: scopeCols }, par));
+                await timer.time("scope_load", () => prewarmScopedVecScan(scoped.db, scoped.dbPath, vecScope!, par));
               },
             },
             warm: 1,
@@ -1947,7 +2005,7 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
           const legs = runVecLegs([query, ...vecLegsOf(expandedQueries)], scopedLeg, legConcurrency);
           // Same pre-warm as above: read the scope's vectors while the leg embeds are in flight.
           await new Promise(resolve => setTimeout(resolve, 0));
-          await timer.time("scope_load", () => prewarmScopedVecScan(scoped.db, scoped.dbPath, { collections: scopeCols }, par));
+          await timer.time("scope_load", () => prewarmScopedVecScan(scoped.db, scoped.dbPath, vecScope!, par));
           vecLegResults = await legs;
         }
       } finally {
@@ -2204,6 +2262,7 @@ async function cmdEval(args: string[]) {
   if (!existsSync(goldPath)) die(`Gold file not found: ${goldPath}`);
 
   const s = getStore();
+  refuseWhileClosed(s.db, "clawmem eval"); // here, because --db names another index
   let result: RunEvalResult;
   try {
     result = await runEval({
@@ -2278,6 +2337,7 @@ async function cmdHook(args: string[]) {
   // PRAGMA below) so a contended init cannot wait the full 5000ms default before it is narrowed. Other
   // hooks (Stop-lane, 30s budget) keep the 5000ms default.
   const s = getStore(hookName === "context-surfacing" ? CONTEXT_SURFACING_WRITE_BUSY_TIMEOUT_MS : 5000);
+  if (HOOK_RULES[hookName] === "refused") refuseWhileClosed(s.db, `clawmem hook ${hookName}`);
   let output: HookOutput;
 
   try {
@@ -2483,7 +2543,7 @@ async function cmdMcp() {
 async function cmdServe(args: string[]) {
   const port = parseInt(args.find((_, i, a) => a[i - 1] === "--port") || "7438", 10);
   const host = args.find((_, i, a) => a[i - 1] === "--host") || "127.0.0.1";
-  const { startServer, QueryRequestError, parseServeRoutes } = await import("./server.ts");
+  const { startServer, QueryRequestError, parseServeRoutes, allServeRoutes } = await import("./server.ts");
   // CLAWMEM_SERVE_ROUTES is checked before the store is opened and any worker is started.
   let openRoutes: ReadonlySet<string> | null = null;
   try {
@@ -2492,6 +2552,8 @@ async function cmdServe(args: string[]) {
     die((err as Error).message);
   }
   const s = getStore();
+  // Closed collections (4k2sd.2): no start with a route open that reads stored text by itself.
+  refuseOpenRoutes(s.db, openRoutes ?? allServeRoutes());
   if (queryBudgetMs() > 0) getFtsLegs().keepWarm(getDefaultDbPath()); // vn4rz.135: FTS worker up before the first request
   if (vecDeadlineMs() > 0 || queryBudgetMs() > 0) {
     // vn4rz.131: this process owns the deadline's worker pool, so the first query finds it warm.
@@ -2517,6 +2579,7 @@ async function cmdServe(args: string[]) {
     // a persistent server (one bad probe took the live endpoint down). Same check, same
     // message, but thrown as a request error the server answers 400 and survives.
     if (collection !== undefined) {
+      refuseClosedScope(s.db, collection, undefined);
       const checked = computeCollectionScope(collection, undefined, collectionsList().map(c => c.name));
       if (checked && "error" in checked) throw new QueryRequestError(checked.error, 400);
     }
@@ -2547,6 +2610,9 @@ async function cmdServe(args: string[]) {
     }
   };
   const queryHandler = (query: string, collection: string | undefined, limit: number, sessionId?: string, arrivedAt?: number, rerank?: boolean) => {
+    // Before the queue: a closed collection is refused even when the budget runs out waiting there.
+    // cmdQuery checks again when the query runs.
+    refuseClosedScope(s.db, collection, resolveSessionTopic(sessionId ?? resolveEnvSessionId(), process.env.CLAWMEM_SESSION_FOCUS));
     // vn4rz.134: the budget starts at arrival, before the queue wait below.
     const budget = QueryBudget.fromEnv(arrivedAt);
     if (!budget) {
@@ -3267,7 +3333,7 @@ async function cmdWatch() {
         const projectDir = detectBeadsProject(fullPath.replace(/\/\.beads\/.*$/, ""));
         if (projectDir) {
           const relativePath = fullPath.slice(col.path.length + 1);
-          console.log(`${c.dim}[${event}]${c.reset} ${col.name}/${relativePath}`);
+          console.log(`${c.dim}[${event}]${c.reset} ${col.name}/${shownPath(s.db, col.name, relativePath)}`);
           const result = await s.syncBeadsIssues(projectDir);
           console.log(`  beads: +${result.created} ~${result.synced}`);
         }
@@ -3296,7 +3362,7 @@ async function cmdWatch() {
         if (!couldMatch) return;
       }
 
-      console.log(`${c.dim}[${event}]${c.reset} ${col.name}/${relativePath}`);
+      console.log(`${c.dim}[${event}]${c.reset} ${col.name}/${shownPath(s.db, col.name, relativePath)}`);
 
       // Re-index just this collection
       const stats = await indexCollection(s, col.name, col.path, col.pattern, { ...collectionIndexOptions(col) });
@@ -4313,6 +4379,10 @@ async function main() {
   const subArgs = args.slice(1);
 
   try {
+    // Closed collections (4k2sd.2). An index that does not exist yet has none.
+    if (COMMAND_RULES[command ?? "help"] === "refused" && existsSync(getDefaultDbPath())) {
+      refuseWhileClosed(getStore().db, `clawmem ${command}`);
+    }
     switch (command) {
       case "init":
         await cmdInit();
@@ -4324,7 +4394,9 @@ async function main() {
           case "add": await cmdCollectionAdd(subSubArgs); break;
           case "list": await cmdCollectionList(); break;
           case "remove": await cmdCollectionRemove(subSubArgs); break;
-          default: die("Usage: clawmem collection <add|list|remove|purge>");
+          case "close":
+          case "open": await cmdCollectionMark(subCmd, subSubArgs); break;
+          default: die("Usage: clawmem collection <add|list|remove|close|open>");
         }
         break;
       }
@@ -4783,11 +4855,15 @@ async function cmdLifecycle(args: string[]) {
       const candidates = store.getArchiveCandidates(policy);
 
       if (dryRun || policy.dry_run) {
+        const closed = leftOutOf(store.db);
+        const shown = candidates.filter(c => !closed.includes(c.collection));
+        noteLeftOut(closed);
         console.log(`Would archive ${candidates.length} document(s):`);
-        for (const c of candidates) {
+        for (const c of shown) {
           console.log(`  - ${c.collection}/${c.path} (${c.content_type}, modified ${c.modified_at.slice(0, 10)}, accessed ${c.last_accessed_at?.slice(0, 10) || "never"})`);
         }
         if (candidates.length === 0) console.log("  (none)");
+        if (shown.length < candidates.length) console.log(`  - ${candidates.length - shown.length} in closed collections`);
         return;
       }
 
@@ -4818,6 +4894,7 @@ async function cmdLifecycle(args: string[]) {
       const store = getStore();
 
       if (values.query) {
+        noteLeftOut(leftOutOf(store.db));
         const results = store.searchArchived(values.query, 20);
 
         if (results.length === 0) {
@@ -4831,6 +4908,7 @@ async function cmdLifecycle(args: string[]) {
           console.log(`  - ${r.collection}/${r.path} (archived ${r.archived_at?.slice(0, 10)})`);
         }
       } else if (values.collection) {
+        leftOutOf(store.db, [values.collection]); // naming a closed one is refused
         const restored = store.restoreArchivedDocuments({ collection: values.collection });
         console.log(`Restored ${restored} documents from collection "${values.collection}"`);
       } else if (values.all) {
@@ -4850,6 +4928,7 @@ async function cmdLifecycle(args: string[]) {
       }
 
       const store = getStore();
+      noteLeftOut(leftOutOf(store.db));
       const results = store.searchArchived(query);
 
       if (results.length === 0) {
@@ -4971,14 +5050,18 @@ async function cmdConsolidate(args: string[]) {
   const dryRun = args.includes("--dry-run");
   const maxDocs = parseInt(args.find(a => /^\d+$/.test(a)) || "50");
 
+  const leaveOut = leftOutOf(store.db);
+  noteLeftOut(leaveOut);
+  const closed = leaveOutSql("collection", leaveOut);
+
   // Find low-confidence documents that might be duplicates
   const candidates = store.db.prepare(`
     SELECT id, collection, path, title, hash, confidence, modified_at
     FROM documents
-    WHERE active = 1 AND confidence < 0.4
+    WHERE active = 1 AND confidence < 0.4${closed.sql}
     ORDER BY confidence ASC
     LIMIT ?
-  `).all(maxDocs) as { id: number; collection: string; path: string; title: string; hash: string; confidence: number; modified_at: string }[];
+  `).all(...closed.params, maxDocs) as { id: number; collection: string; path: string; title: string; hash: string; confidence: number; modified_at: string }[];
 
   if (candidates.length === 0) {
     console.log("No low-confidence documents to consolidate.");
@@ -5117,6 +5200,7 @@ async function cmdDiary(args: string[]) {
 
       const limit = parseInt(values.last || "10", 10);
       const s = getStore();
+      leftOutOf(s.db, ["_clawmem"]); // it reads this one collection, so naming it is refused
 
       const rows = s.db.prepare(`
         SELECT d.id, d.path, d.title, d.modified_at as modifiedAt, d.domain,
@@ -5322,6 +5406,8 @@ ${c.bold}Setup:${c.reset}
   clawmem collection add <path> --name <name>
   clawmem collection list
   clawmem collection remove <name>     Forget the collection in config.yaml (does NOT delete indexed rows)
+  clawmem collection close <name>      Close it: searches leave it out, naming it is refused (exit 3)
+  clawmem collection open <name>       Take that back
   clawmem setup hooks [--remove]       Install/remove Claude Code hooks
   clawmem setup mcp [--remove]         Register/remove MCP in ~/.claude.json
   clawmem setup openclaw [--link] [--remove]   Install/remove ClawMem as OpenClaw memory plugin
@@ -5417,6 +5503,10 @@ ${c.bold}Options:${c.reset}
 }
 
 main().catch(err => {
+  if (err instanceof ClosedCollectionError) {
+    console.error(`${c.red}Error:${c.reset} ${err.message}`);
+    process.exit(err.exitCode);
+  }
   console.error(err);
   process.exit(1);
 });
