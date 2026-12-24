@@ -99,6 +99,7 @@ import {
   markedCollections,
   markOpen,
   refuseClosedScope,
+  refuseOwnCollection,
   refuseOpenRoutes,
   refuseWhileClosed,
   shownPath,
@@ -258,6 +259,10 @@ async function cmdCollectionMark(action: "close" | "open", args: string[]) {
     !!s.db.prepare("SELECT 1 FROM documents WHERE collection = ? LIMIT 1").get(name);
   if (!known) die(`Unknown collection '${name}'. Available: ${collectionsList().map(col => col.name).join(", ")}`);
   const added = markClosed(s.db, name);
+  // The stored profile quotes decisions and hubs of every collection, and it is itself searchable in
+  // `_clawmem`: rebuild it without what is closed now.
+  const { getProfile, updateProfile } = await import("./profile.ts");
+  if (getProfile(s)) updateProfile(s);
   console.log(`${c.green}${added ? "Closed" : "Already closed:"} collection '${name}'${c.reset}`);
 }
 
@@ -4572,6 +4577,7 @@ async function cmdMigrate(args: string[]) {
   }
   const apply = rest.includes("--apply");
   const s = getStore();
+  refuseOwnCollection(s.db); // the edges it prints join `_clawmem` observations and quote them
 
   // --- restore-edge -----------------------------------------------------------
   const restoreRaw = flagValue("--restore-edge");
@@ -4742,6 +4748,7 @@ async function cmdMigrate(args: string[]) {
  */
 async function cmdCausalAudit(args: string[]) {
   const s = getStore();
+  refuseOwnCollection(s.db); // event details quote `_clawmem` observations
   const json = args.includes("--json");
   const runKeyIdx = args.indexOf("--run");
   const runKey = runKeyIdx !== -1 ? args[runKeyIdx + 1] : null;
@@ -5200,7 +5207,7 @@ async function cmdDiary(args: string[]) {
 
       const limit = parseInt(values.last || "10", 10);
       const s = getStore();
-      leftOutOf(s.db, ["_clawmem"]); // it reads this one collection, so naming it is refused
+      refuseOwnCollection(s.db);
 
       const rows = s.db.prepare(`
         SELECT d.id, d.path, d.title, d.modified_at as modifiedAt, d.domain,

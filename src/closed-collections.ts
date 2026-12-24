@@ -148,6 +148,14 @@ export function leaveOutSql(column: string, leaveOut: readonly string[]): { sql:
   return { sql: ` AND ${column} NOT IN (${leaveOut.map(() => "?").join(",")})`, params: [...leaveOut] };
 }
 
+/**
+ * For the commands that read ClawMem's own `_clawmem` collection and no other (diary, the causal
+ * tools): they refuse when that one is closed.
+ */
+export function refuseOwnCollection(db: Database): void {
+  leftOutOf(db, ["_clawmem"]);
+}
+
 /** A document's path for a log line: hidden when its collection is closed, or when that is unknown. */
 export function shownPath(db: Database, collection: string, path: string): string {
   try {
@@ -185,14 +193,14 @@ export const COMMAND_RULES: Record<string, WayInRule> = {
   budget: "refused",
   reflect: "refused",
   profile: "refused",
-  "causal-audit": "refused",
-  migrate: "refused",
 
   eval: "own-check",
   hook: "own-check",
   mcp: "own-check",
   serve: "own-check",
   diary: "own-check",
+  "causal-audit": "own-check",
+  migrate: "own-check",
 
   init: "no-stored-text",
   collection: "no-stored-text",
