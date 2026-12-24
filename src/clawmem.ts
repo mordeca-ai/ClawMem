@@ -3,6 +3,7 @@
  * ClawMem CLI - Hybrid agent memory (QMD search + SAME memory layer)
  */
 
+import { Database } from "bun:sqlite";
 import { parseArgs } from "util";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { resolve as pathResolve, basename, relative as pathRelative } from "path";
@@ -183,15 +184,37 @@ async function cmdInit() {
   console.log(`  clawmem embed`);
 }
 
-/** The check before a folder is registered. It opens the index read-only; without one nothing is closed. */
+/**
+ * The check before a folder is registered; without an index nothing is closed. A plain read-only
+ * handle, no Store: that one switches the file to WAL, which a read-only handle cannot do on an index
+ * restored from `clawmem backup`.
+ */
 function refuseClosedFolderInIndex(name: string, path: string): void {
   if (!existsSync(getDefaultDbPath())) return;
-  const ro = createStore(getDefaultDbPath(), { readonly: true });
+  const db = new Database(getDefaultDbPath(), { readonly: true });
   try {
-    refuseClosedFolder(ro.db, name, path);
+    db.exec("PRAGMA busy_timeout = 5000");
+    refuseClosedFolder(db, name, path);
   } finally {
-    ro.close();
+    db.close();
   }
+}
+
+/** Open collections that hold the same files as a closed one: closing that one does not cover them. */
+function openCollectionsOnClosedFolders(s: Store): string[] {
+  const closed = markedCollections(s.db);
+  return collectionsList()
+    .filter(col => !includesName(closed, col.name))
+    .filter(col => {
+      try {
+        refuseClosedFolder(s.db, col.name, col.path);
+        return false;
+      } catch (e) {
+        if (e instanceof ClosedCollectionError) return true;
+        throw e;
+      }
+    })
+    .map(col => col.name);
 }
 
 async function cmdCollectionAdd(args: string[]) {
@@ -288,6 +311,11 @@ async function cmdCollectionMark(action: "close" | "open", args: string[]) {
       `Run 'clawmem collection close ${name}' again.`);
   }
   console.log(`${c.green}${added ? "Closed" : "Already closed:"} collection '${name}'${c.reset}`);
+  const twins = openCollectionsOnClosedFolders(s);
+  if (twins.length > 0) {
+    console.error(`Warning: still open, and on a folder that overlaps a closed one: ${twins.join(", ")}. ` +
+      `Searches show the same files from there. Close them too, or remove them.`);
+  }
 }
 
 async function cmdCollectionRemove(args: string[]) {

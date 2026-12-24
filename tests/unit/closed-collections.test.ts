@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   appendFileSync,
@@ -677,6 +678,36 @@ describe("Delta 1: spelling and folders", () => {
     ).toBe(0);
     expect((await clawmem(f, ["collection", "open", CLOSED])).code).toBe(0);
     expect((await clawmem(f, ["collection", "add", folder, "--name", "other"])).code).toBe(0);
+  });
+
+  test("collection add works on an index restored from a backup, and still refuses there", async () => {
+    const f = own();
+    const folder = join(f.root, "files", CLOSED);
+    expect((await clawmem(f, ["collection", "close", CLOSED])).code).toBe(0);
+    // `clawmem backup` writes with VACUUM INTO: the copy is not in WAL mode.
+    const restored = join(f.root, "restored.sqlite");
+    const db = new Database(join(f.root, "index.sqlite"));
+    db.exec(`VACUUM INTO '${restored}'`);
+    db.close();
+    const env = { INDEX_PATH: restored };
+    mkdirSync(join(f.root, "fresh"));
+    const add = await clawmem(f, ["collection", "add", join(f.root, "fresh"), "--name", "fresh"], { env });
+    expect(add.code, add.all).toBe(0);
+    expect((await clawmem(f, ["collection", "add", folder, "--name", "other"], { env })).code).toBe(3);
+    writeFileSync(join(f.root, "empty.sqlite"), "");
+    const empty = { INDEX_PATH: join(f.root, "empty.sqlite") };
+    expect((await clawmem(f, ["collection", "add", folder, "--name", "third"], { env: empty })).code).toBe(0);
+  });
+
+  test("close names a second open collection on the same folder", async () => {
+    const f = own();
+    const folder = join(f.root, "files", CLOSED);
+    expect((await clawmem(f, ["collection", "open", CLOSED])).code).toBe(0);
+    expect((await clawmem(f, ["collection", "add", folder, "--name", "twin"])).code).toBe(0);
+    const close = await clawmem(f, ["collection", "close", CLOSED]);
+    expect(close.code).toBe(0);
+    expect(close.stderr).toContain("overlaps a closed one: twin.");
+    expect((await clawmem(f, ["collection", "close", "twin"])).stderr).not.toContain("overlaps");
   });
 
   test("a collection that was closed without a known folder blocks no folder", async () => {
