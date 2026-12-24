@@ -17,7 +17,7 @@ import { enrichResults, fuseAndRerank, toRanked, RERANK_DEGENERATE_FLOOR } from 
 import { applyCompositeScoring, hasRecencyIntent, type EnrichedResult } from "./memory.ts";
 import { applyMMRDiversity } from "./mmr.ts";
 import { listCollections, collectionIndexOptions } from "./collections.ts";
-import { ClosedCollectionError, refuseOpenRoutes, refuseRoute } from "./closed-collections.ts";
+import { ClosedCollectionError, refuseRoute } from "./closed-collections.ts";
 import { runCausalRetrieval, hasCausalSignal, hasTimelineSignal } from "./causal-retrieval.ts";
 import { capCausalWire } from "./causal-reader.ts";
 import { getDefaultLlamaCpp } from "./llm.ts";
@@ -928,7 +928,6 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
   // Both read once, when the server starts. A bad route setting throws before the port opens.
   const apiToken = process.env.CLAWMEM_API_TOKEN || null;
   const openRoutes = parseServeRoutes(process.env.CLAWMEM_SERVE_ROUTES);
-  refuseOpenRoutes(store.db, openRoutes ?? allServeRoutes());
 
   return Bun.serve({
     port,

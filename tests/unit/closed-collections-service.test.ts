@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ROUTE_RULES } from "../../src/closed-collections.ts";
-import { routes, startServer } from "../../src/server.ts";
+import { routes } from "../../src/server.ts";
 import { createStore } from "../../src/store.ts";
 import {
   buildFixture, clawmem, CLOSED, copyFixture, FOCUS_SESSION, mark, plantedIn, postQuery, QUERY, REPO_ROOT,
@@ -170,9 +170,6 @@ describe("1: every other route", () => {
       expect(run.code, run.all).toBe(3);
       expect(run.stderr).toContain("GET /export");
     }
-    const store = createStore(f.db);
-    expect(() => startServer(store, 0)).toThrow("closed"); // the plain library entry as well
-    store.close();
     await (await startServe(f, { env: ROUTES })).stop();
   });
 });

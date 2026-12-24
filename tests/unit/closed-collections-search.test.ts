@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatQueryForEmbedding, setDefaultLlamaCpp } from "../../src/llm.ts";
 import {
-  createStore, prepareScopedVecScan, searchVecDetailed, type SearchResult, type Store,
+  createStore, prepareScopedVecScan, searchVecDetailed, searchVecMatch, type SearchResult, type Store,
 } from "../../src/store.ts";
 import { resetVecScopeScanStats, vecScopeScanStats } from "../../src/vec-scope-scan.ts";
 import { FtsLegs } from "../../src/fts-legs.ts";
+import { searchVecBounded, startVectorDaemon } from "../../src/vector-daemon.ts";
 import type { ScopedLegResult } from "../../src/vec-legs.ts";
 import { fakeEmbedVector, startFakeEmbedServer, type FakeEmbedServer } from "../helpers/fake-embed-server.ts";
 import {
@@ -141,8 +142,9 @@ describe("9: an index that is mostly closed still answers in full", () => {
   beforeAll(() => {
     store = createStore(join(ROOT, "mostly.sqlite"));
     store.db.exec("BEGIN");
-    // 1200 closed documents nearer to the question than any open one, across more than one vec0
-    // chunk; the 40 open ones lie at both ends of the index.
+    // More closed documents than one vec0 search can return (4096), all nearer to the question than
+    // any open one, so a search that drops them afterwards comes back empty. The 40 open ones lie at
+    // both ends of the index.
     open = [];
     const openDoc = (i: number) => {
       const d = { collection: i % 2 ? "notes" : "docs", path: `open-${i}.md`, title: `Open ${i}`, body: `${QUERY} beside ${"other words ".repeat(3 + i)} ${i}` };
@@ -150,7 +152,7 @@ describe("9: an index that is mostly closed still answers in full", () => {
       open.push({ path: `clawmem://${d.collection}/${d.path}`, text: `${d.title} ${d.body}` });
     };
     for (let i = 0; i < 20; i++) openDoc(i);
-    for (let i = 0; i < 1200; i++) {
+    for (let i = 0; i < 4200; i++) {
       seedDoc(store, { collection: CLOSED, path: `plantedpath-${i}.md`, title: QUERY, body: `${QUERY} ${QUERY} zorblatt${i}` });
     }
     for (let i = 20; i < 40; i++) openDoc(i);
@@ -198,6 +200,25 @@ describe("9: an index that is mostly closed still answers in full", () => {
       expect(plantedIn(JSON.stringify(cut))).toEqual([]);
     } finally {
       Date.now = real;
+    }
+  });
+
+  test("a running vector daemon, which scans everything, does not shorten the answer", async () => {
+    const before = process.env.XDG_RUNTIME_DIR;
+    process.env.XDG_RUNTIME_DIR = join(plain.root, "run");
+    let scans = 0;
+    const daemon = await startVectorDaemon(store, () => {}, async (query, model, limit) => {
+      scans++;
+      return searchVecMatch(store.db, query, model, limit);
+    });
+    try {
+      const hits = await searchVecBounded(store, QUERY, EMBED_MODEL, LIMIT);
+      expect(scans).toBe(1);
+      expect(hits.map((r) => r.filepath)).toEqual(exact(LIMIT));
+    } finally {
+      daemon?.close();
+      if (before === undefined) delete process.env.XDG_RUNTIME_DIR;
+      else process.env.XDG_RUNTIME_DIR = before;
     }
   });
 

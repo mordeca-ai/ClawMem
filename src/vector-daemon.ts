@@ -296,17 +296,16 @@ export async function searchVecBounded(
   deadlineMs?: number,
 ): Promise<SearchResult[]> {
   const startedAt = VEC_TIMING ? Date.now() : 0;
-  // Closed collections (4k2sd.2): the daemon scans everything, so dropping them afterwards would
-  // return too few hits. The in-process search reads only what is open.
-  if (leftOutOf(store.db, collections).length > 0) {
-    return store.searchVec(query, model, limit, collectionId, collections, dateRange, deadlineMs);
-  }
   const ipcTimeoutMs = deadlineMs !== undefined ? deadlineMs - Date.now() : DEFAULT_IPC_TIMEOUT_MS;
   const outcome = await daemonVecMatch(store.dbPath, { query, model, limit, deadlineMs }, ipcTimeoutMs);
   let results: SearchResult[];
   switch (outcome.status) {
     case "ok":
-      results = hydrateVecResults(store.db, outcome.results, limit, collectionId, collections, dateRange);
+      // Closed collections (4k2sd.2): the daemon scans everything, so dropping them from its hits
+      // would leave too few. The in-process search reads only what is open.
+      results = leftOutOf(store.db, collections).length > 0
+        ? await store.searchVec(query, model, limit, collectionId, collections, dateRange, deadlineMs)
+        : hydrateVecResults(store.db, outcome.results, limit, collectionId, collections, dateRange);
       break;
     case "absent":
       results = await store.searchVec(query, model, limit, collectionId, collections, dateRange, deadlineMs);
