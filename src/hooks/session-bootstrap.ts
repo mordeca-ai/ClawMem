@@ -20,7 +20,7 @@ import {
 } from "../hooks.ts";
 import { sanitizeSnippet } from "../promptguard.ts";
 import { getProfile } from "../profile.ts";
-import { leftOutOf } from "../closed-collections.ts";
+import { includesName, leftOutOf } from "../closed-collections.ts";
 import { hostname } from "os";
 
 // =============================================================================
@@ -188,7 +188,7 @@ function getLatestHandoff(
   if (parts.length >= 2) {
     const collection = parts[0]!;
     const path = parts.slice(1).join("/");
-    const docInfo = closed.includes(collection) ? null : store.findActiveDocument(collection, path);
+    const docInfo = includesName(closed, collection) ? null : store.findActiveDocument(collection, path);
     if (docInfo) {
       const body = store.getDocumentBody({ filepath: handoffPath, displayPath: handoffPath } as any);
       if (body) {

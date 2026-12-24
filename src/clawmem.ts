@@ -93,11 +93,13 @@ import {
   ClosedCollectionError,
   COMMAND_RULES,
   HOOK_RULES,
+  includesName,
   leaveOutSql,
   leftOutOf,
   markClosed,
   markedCollections,
   markOpen,
+  refuseClosedFolder,
   refuseClosedScope,
   refuseOwnCollection,
   refuseOpenRoutes,
@@ -181,6 +183,17 @@ async function cmdInit() {
   console.log(`  clawmem embed`);
 }
 
+/** The check before a folder is registered. It opens the index read-only; without one nothing is closed. */
+function refuseClosedFolderInIndex(name: string, path: string): void {
+  if (!existsSync(getDefaultDbPath())) return;
+  const ro = createStore(getDefaultDbPath(), { readonly: true });
+  try {
+    refuseClosedFolder(ro.db, name, path);
+  } finally {
+    ro.close();
+  }
+}
+
 async function cmdCollectionAdd(args: string[]) {
   const { values, positionals } = parseArgs({
     args,
@@ -208,6 +221,7 @@ async function cmdCollectionAdd(args: string[]) {
   if (contentType && !(contentType in HALF_LIVES)) {
     die(`Invalid --content-type '${contentType}' (known: ${Object.keys(HALF_LIVES).join(", ")})`);
   }
+  refuseClosedFolderInIndex(name, absPath);
   collectionsAdd(name, absPath, values.pattern, contentType);
   console.log(`${c.green}Added collection '${name}'${c.reset} → ${absPath}`);
   console.log(`  Pattern: ${values.pattern}`);
@@ -236,7 +250,7 @@ async function cmdCollectionList() {
     console.log(`  Files:    ${count}`);
     if (col.content_type) console.log(`  Type:     ${col.content_type} (default for frontmatter-less docs)`);
     if (col.update) console.log(`  Update:   ${col.update}`);
-    if (markedCollections(s.db).includes(col.name)) console.log(`  Closed:   yes (searches leave it out)`);
+    if (includesName(markedCollections(s.db), col.name)) console.log(`  Closed:   yes (searches leave it out)`);
     console.log();
   }
 }
@@ -255,14 +269,24 @@ async function cmdCollectionMark(action: "close" | "open", args: string[]) {
     console.log(`${c.green}Opened collection '${name}'${c.reset}`);
     return;
   }
-  const known = getCollection(name) !== null ||
+  const registered = getCollection(name) ?? collectionsList().find(col => includesName([name], col.name));
+  const known = !!registered ||
     !!s.db.prepare("SELECT 1 FROM documents WHERE collection = ? LIMIT 1").get(name);
   if (!known) die(`Unknown collection '${name}'. Available: ${collectionsList().map(col => col.name).join(", ")}`);
-  const added = markClosed(s.db, name);
+  const added = markClosed(s.db, name, registered?.path);
   // The stored profile quotes decisions and hubs of every collection, and it is itself searchable in
   // `_clawmem`: rebuild it without what is closed now.
   const { getProfile, updateProfile } = await import("./profile.ts");
-  if (getProfile(s)) updateProfile(s);
+  let failure: string | null = null;
+  try {
+    if (getProfile(s) && updateProfile(s) !== "rebuilt") failure = "it could not be written";
+  } catch (e) {
+    failure = e instanceof Error ? e.message : String(e);
+  }
+  if (failure) {
+    die(`Collection '${name}' is closed, but the stored profile was not rebuilt and may still quote it: ${failure}. ` +
+      `Run 'clawmem collection close ${name}' again.`);
+  }
   console.log(`${c.green}${added ? "Closed" : "Already closed:"} collection '${name}'${c.reset}`);
 }
 
@@ -1434,7 +1458,7 @@ async function cmdList(args: string[]) {
 
   const s = getStore();
   const col = values.collection || null;
-  const leaveOut = leftOutOf(s.db, col ? [col] : undefined);
+  const leaveOut = leftOutOf(s.db, col?.split(","));
   noteLeftOut(leaveOut);
   const closed = leaveOutSql("collection", leaveOut);
 
@@ -4156,6 +4180,7 @@ async function cmdBootstrap(args: string[]) {
   const existing = collectionsList().find(col => col.path === absPath);
   if (!existing) {
     console.log(`${c.cyan}Step 2: Adding collection '${name}'${c.reset}`);
+    refuseClosedFolderInIndex(name, absPath);
     collectionsAdd(name, absPath, DEFAULT_GLOB);
     console.log(`  ${c.green}Added${c.reset} ${absPath}`);
   } else {
@@ -4863,7 +4888,7 @@ async function cmdLifecycle(args: string[]) {
 
       if (dryRun || policy.dry_run) {
         const closed = leftOutOf(store.db);
-        const shown = candidates.filter(c => !closed.includes(c.collection));
+        const shown = candidates.filter(c => !includesName(closed, c.collection));
         noteLeftOut(closed);
         console.log(`Would archive ${candidates.length} document(s):`);
         for (const c of shown) {
@@ -4915,7 +4940,7 @@ async function cmdLifecycle(args: string[]) {
           console.log(`  - ${r.collection}/${r.path} (archived ${r.archived_at?.slice(0, 10)})`);
         }
       } else if (values.collection) {
-        leftOutOf(store.db, [values.collection]); // naming a closed one is refused
+        leftOutOf(store.db, values.collection.split(",")); // naming a closed one is refused
         const restored = store.restoreArchivedDocuments({ collection: values.collection });
         console.log(`Restored ${restored} documents from collection "${values.collection}"`);
       } else if (values.all) {

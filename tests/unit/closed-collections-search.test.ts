@@ -140,6 +140,8 @@ describe("the workers leave out what the message carries", () => {
         throw new Error(`${all.status} ${left.status}`);
       expect(planted(all.results)).toBeGreaterThan(5);
       expect(planted(left.results)).toBe(0);
+      const shouted = await legs.search(plain.db, QUERY, 60, undefined, 120_000, ["MONCHUJO"]);
+      expect(shouted).toEqual(left); // another spelling is the same collection
       expect(left.results.length).toBe(all.results.length - planted(all.results));
     } finally {
       legs.close();

@@ -37,7 +37,9 @@ self.onmessage = (ev: MessageEvent) => {
     self.postMessage({
       id,
       ok: true,
-      results: st.searchFTS(query, limit, undefined, collections, undefined, leaveOut),
+      results: st.searchFTS(query, limit, undefined, collections, undefined, undefined, {
+        leaveOut,
+      }),
     });
   } catch (e) {
     self.postMessage({ id, ok: false, error: e instanceof Error ? e.message : String(e) });

@@ -46,7 +46,7 @@ import {
   type NamedCollection,
 } from "./collections.ts";
 import { getVaultPath } from "./config.ts";
-import { leaveOutSql, leftOutOf, markClosed, markedCollections, markOpen } from "./closed-collections.ts";
+import { leaveOutSql, leftOutOf, markedCollections, markOpen, markRenamed } from "./closed-collections.ts";
 import {
   queryBeadsList,
   formatBeadsIssueAsMarkdown,
@@ -1807,7 +1807,7 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }) => SearchResult[];
+  searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }) => SearchResult[];
   searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number, leaveOut?: string[]) => Promise<SearchResult[]>;
   searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => Promise<VecSearchDetailedResult>;
 
@@ -1868,7 +1868,7 @@ export type Store = {
   // SAME: Document metadata operations
   updateDocumentMeta: (docId: number, meta: { domain?: string; workstream?: string; description?: string; keywords?: string; tags?: string; content_type?: string; review_by?: string; confidence?: number; quality_score?: number; authored_at?: string | null }) => void;
   incrementAccessCount: (paths: string[]) => void;
-  getDocumentsByType: (contentType: string, limit?: number, opts?: { orderBy?: "operational" | "effective" }) => DocumentRow[];
+  getDocumentsByType: (contentType: string, limit?: number, opts?: DocumentsByTypeOpts) => DocumentRow[];
   getStaleDocuments: (beforeDate: string) => DocumentRow[];
   pinDocument: (collection: string, path: string, pinned: boolean) => void;
   snoozeDocument: (collection: string, path: string, until: string | null) => void;
@@ -2040,7 +2040,7 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     toVirtualPath: (absolutePath: string) => toVirtualPath(db, absolutePath),
 
     // Search
-    searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }) => searchFTS(db, query, limit, collectionId, collections, dateRange, excludeCollections, opts),
+    searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }) => searchFTS(db, query, limit, collectionId, collections, dateRange, excludeCollections, opts),
     searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number, leaveOut?: string[]) => searchVec(db, query, model, limit, collectionId, collections, dateRange, deadlineMs, leaveOut),
     searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => searchVecDetailed(db, query, model, limit, opts),
 
@@ -2138,7 +2138,7 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     // SAME: Document metadata operations
     updateDocumentMeta: (docId: number, meta) => updateDocumentMetaFn(db, docId, meta),
     incrementAccessCount: (paths: string[]) => incrementAccessCountFn(db, paths),
-    getDocumentsByType: (contentType: string, limit?: number, opts?: { orderBy?: "operational" | "effective" }) => getDocumentsByTypeFn(db, contentType, limit, opts),
+    getDocumentsByType: (contentType: string, limit?: number, opts?: DocumentsByTypeOpts) => getDocumentsByTypeFn(db, contentType, limit, opts),
     getStaleDocuments: (beforeDate: string) => getStaleDocumentsFn(db, beforeDate),
     pinDocument: (collection: string, path: string, pinned: boolean) => pinDocumentFn(db, collection, path, pinned),
     snoozeDocument: (collection: string, path: string, until: string | null) => snoozeDocumentFn(db, collection, path, until),
@@ -4259,12 +4259,13 @@ export function listCollections(db: Database): { name: string; pwd: string; glob
  */
 export function renameCollection(db: Database, oldName: string, newName: string): void {
   // A closed collection stays closed under its new name: marked before its documents move.
-  const wasClosed = markedCollections(db).includes(oldName);
-  if (wasClosed) markClosed(db, newName);
+  markRenamed(db, oldName, newName);
   // Update all documents with the new collection name in database
   db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`)
     .run(newName, oldName);
-  if (wasClosed) markOpen(db, oldName);
+  // The old marker goes only when no document is left under any spelling of the old name.
+  const left = db.prepare(`SELECT 1 FROM documents WHERE collection = ? COLLATE NOCASE LIMIT 1`).get(oldName);
+  if (!left) markOpen(db, oldName);
 
   // Rename in YAML config
   collectionsRenameCollection(oldName, newName);
@@ -4533,6 +4534,8 @@ export type SearchFTSFilters = {
   dateRange?: { start: string; end: string };
   excludeCollections?: string[];
   observationsOnly?: boolean;
+  /** Closed collections, left out in any spelling (4k2sd.2). */
+  leaveOut?: string[];
 };
 
 /**
@@ -4540,7 +4543,7 @@ export type SearchFTSFilters = {
  * EXPLAIN QUERY PLAN the exact statement searchFTS runs (master-harness-b1q42.82).
  */
 export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: SearchFTSFilters = {}): { sql: string; params: (string | number)[] } {
-  const { collectionId, collections, dateRange, excludeCollections, observationsOnly } = filters;
+  const { collectionId, collections, dateRange, excludeCollections, observationsOnly, leaveOut } = filters;
   // WHY CROSS JOIN (master-harness-b1q42.82): with a selective-looking predicate on d
   // (e.g. d.collection IN (...) over a large collection), bun's bundled SQLite 3.51.x
   // planner picks `documents` as the OUTER loop via idx_documents_collection and re-runs
@@ -4591,6 +4594,9 @@ export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: Sear
     sql += ` AND d.collection NOT IN (${exPlaceholders})`;
     params.push(...excludeCollections);
   }
+  const closed = leaveOutSql("d.collection", leaveOut ?? []);
+  sql += closed.sql;
+  params.push(...closed.params);
 
   // WHY observation lane (v0.32.0): the structural predicate is applied IN the candidate
   // selection, so `limit` is satisfied with eligible observation documents by construction —
@@ -4607,14 +4613,14 @@ export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: Sear
   return { sql, params };
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }): SearchResult[] {
+export function searchFTS(db: Database, query: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
 
   const unscoped = collectionId === undefined && (!collections || collections.length !== 1);
   const closed = leftOutOf(db, namedCollections({ collectionId, collections }));
-  if (closed.length > 0) excludeCollections = [...new Set([...(excludeCollections ?? []), ...closed])];
-  const { sql, params } = buildSearchFTSSql(ftsQuery, unscoped ? limit * 2 : limit, { collectionId, collections, dateRange, excludeCollections, observationsOnly: opts?.observationsOnly });
+  const leaveOut = [...new Set([...(opts?.leaveOut ?? []), ...closed])];
+  const { sql, params } = buildSearchFTSSql(ftsQuery, unscoped ? limit * 2 : limit, { collectionId, collections, dateRange, excludeCollections, observationsOnly: opts?.observationsOnly, leaveOut });
 
   const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; modified_at: string; bm25_score: number }[];
   const results = rows.map(row => {
@@ -7024,14 +7030,21 @@ function incrementAccessCountFn(db: Database, paths: string[]): void {
   `).run(now, ...paths);
 }
 
-function getDocumentsByTypeFn(db: Database, contentType: string, limit: number = 10, opts?: { orderBy?: "operational" | "effective" }): DocumentRow[] {
+export type DocumentsByTypeOpts = {
+  orderBy?: "operational" | "effective";
+  /** The caller stores the text where everybody reads it: leave out every closed collection, also
+   * those this process may open (4k2sd.2). */
+  forEverybody?: boolean;
+};
+
+function getDocumentsByTypeFn(db: Database, contentType: string, limit: number = 10, opts?: DocumentsByTypeOpts): DocumentRow[] {
   // §51.1 D13: "effective" orders/limits by content time (authorship when known).
   // Content-currency callers must use the returned effectiveAt — not modifiedAt —
   // for ordering, cutoff filtering, and displayed dates. Default stays operational.
   const orderExpr = opts?.orderBy === "effective"
     ? "COALESCE(d.authored_at, d.modified_at)"
     : "d.modified_at";
-  const closed = leaveOutSql("d.collection", leftOutOf(db));
+  const closed = leaveOutSql("d.collection", opts?.forEverybody ? markedCollections(db) : leftOutOf(db));
   return db.prepare(`
     SELECT d.id, d.collection, d.path, d.title, d.hash, d.modified_at as modifiedAt,
            d.authored_at as authoredAt,

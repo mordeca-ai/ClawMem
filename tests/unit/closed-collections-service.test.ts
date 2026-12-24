@@ -215,7 +215,10 @@ describe("1: every other route", () => {
   test("the service does not start with such a route open, and does with POST /query alone", async () => {
     const f = own();
     mark(f, true);
-    for (const env of [{}, { CLAWMEM_SERVE_ROUTES: "POST /query,GET /export" }]) {
+    for (const env of [
+      {} as Record<string, string>,
+      { CLAWMEM_SERVE_ROUTES: "POST /query,GET /export" },
+    ]) {
       const run = await clawmem(f, ["serve", "--port", "0"], { env });
       expect(run.code, run.all).toBe(3);
       expect(run.stderr).toContain("GET /export");

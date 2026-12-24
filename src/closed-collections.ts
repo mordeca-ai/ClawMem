@@ -13,8 +13,10 @@
  * refusal. With nothing closed, every caller takes the path it took before.
  */
 import type { Database } from "bun:sqlite";
+import { realpathSync } from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
 import { isMainThread } from "node:worker_threads";
-import { getCollection } from "./collections.ts";
+import { getCollection, listCollections } from "./collections.ts";
 import { ClawMemError } from "./errors.ts";
 
 export const OPEN_COLLECTIONS_ENV = "CLAWMEM_OPEN_COLLECTIONS";
@@ -41,32 +43,128 @@ export class ClosedCollectionError extends ClawMemError {
 // The marker
 // =============================================================================
 
-/** Every collection marked closed in this index. A failed read refuses. */
-export function markedCollections(db: Database): string[] {
+/** Names are compared without case, as `-c` resolves them: another spelling is the same collection. */
+const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
+export const includesName = (names: readonly string[], name: string): boolean =>
+  names.some((n) => sameName(n, name));
+
+type Mark = { name: string; folder: string | null };
+
+/**
+ * The rows of the marker. The value is the collection's folder when it was closed, or '1'. An index
+ * without the table is from before it: nothing was ever marked there. Any other failed read refuses.
+ */
+function marks(db: Database): Mark[] {
   try {
     const rows = db
-      .prepare(`SELECT flag FROM vault_flags WHERE substr(flag, 1, ?) = ? ORDER BY flag`)
-      .all(FLAG_PREFIX.length, FLAG_PREFIX) as { flag: string }[];
-    return rows.map((r) => r.flag.slice(FLAG_PREFIX.length));
+      .prepare(`SELECT flag, value FROM vault_flags WHERE substr(flag, 1, ?) = ? ORDER BY flag`)
+      .all(FLAG_PREFIX.length, FLAG_PREFIX) as { flag: string; value: string }[];
+    return rows.map(({ flag, value }) => ({
+      name: flag.slice(FLAG_PREFIX.length),
+      folder: isAbsolute(value) ? value : null,
+    }));
   } catch (e) {
-    throw new ClosedCollectionError(
-      `Refused: this index does not say which collections are closed (${e instanceof Error ? e.message : String(e)})`,
-      e instanceof Error ? e : undefined,
-    );
+    if (!hasMarkerTable(db)) return [];
+    throw unreadable(e);
   }
 }
 
-/** Mark `name` closed. False when it already was. */
-export function markClosed(db: Database, name: string): boolean {
-  const { changes } = db
-    .prepare(`INSERT OR IGNORE INTO vault_flags (flag, value, updated_at) VALUES (?, '1', ?)`)
-    .run(FLAG_PREFIX + name, new Date().toISOString());
-  return changes > 0;
+function hasMarkerTable(db: Database): boolean {
+  try {
+    return db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'vault_flags'`).get() !== null;
+  } catch (e) {
+    throw unreadable(e);
+  }
+}
+
+const unreadable = (e: unknown): ClosedCollectionError =>
+  new ClosedCollectionError(
+    `Refused: this index does not say which collections are closed (${e instanceof Error ? e.message : String(e)})`,
+    e instanceof Error ? e : undefined,
+  );
+
+/**
+ * Every collection marked closed, whatever this process may open. Text that is stored for everybody
+ * (the profile, CLAUDE.md files) leaves out all of these.
+ */
+export function markedCollections(db: Database): string[] {
+  return marks(db).map((m) => m.name);
+}
+
+/** Mark `name` closed and note its folder, when known. False when it already was. */
+export function markClosed(db: Database, name: string, folder?: string | null): boolean {
+  const mark = marks(db).find((m) => sameName(m.name, name));
+  const now = new Date().toISOString();
+  if (!mark) {
+    db.prepare(`INSERT OR IGNORE INTO vault_flags (flag, value, updated_at) VALUES (?, ?, ?)`).run(
+      FLAG_PREFIX + name,
+      folder ? realFolder(folder) : "1",
+      now,
+    );
+    return true;
+  }
+  if (folder) {
+    db.prepare(`UPDATE vault_flags SET value = ?, updated_at = ? WHERE flag = ?`).run(
+      realFolder(folder),
+      now,
+      FLAG_PREFIX + mark.name,
+    );
+  }
+  return false;
 }
 
 /** Take the marker away. False when there was none. */
 export function markOpen(db: Database, name: string): boolean {
-  return db.prepare(`DELETE FROM vault_flags WHERE flag = ?`).run(FLAG_PREFIX + name).changes > 0;
+  return (
+    db.prepare(`DELETE FROM vault_flags WHERE flag = ? COLLATE NOCASE`).run(FLAG_PREFIX + name)
+      .changes > 0
+  );
+}
+
+/** Give the marker of a renamed collection its new name, folder included. */
+export function markRenamed(db: Database, oldName: string, newName: string): void {
+  const mark = marks(db).find((m) => sameName(m.name, oldName));
+  if (mark && !sameName(oldName, newName)) markClosed(db, newName, mark.folder);
+}
+
+/** The folder without symbolic links, so that a detour does not hide it. */
+function realFolder(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * Refuse to register `path` as `name` when it is the folder of a closed collection of another name,
+ * lies inside it or contains it. The registration is for everybody, so every marked one counts.
+ */
+export function refuseClosedFolder(db: Database, name: string, path: string): void {
+  const folder = realFolder(path);
+  const within = (inner: string, outer: string) =>
+    inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+  const hit = marks(db).find(
+    (m) =>
+      m.folder && !sameName(m.name, name) && (within(folder, m.folder) || within(m.folder, folder)),
+  );
+  if (hit) {
+    throw new ClosedCollectionError(
+      `Collection '${name}' is refused: its folder overlaps the one of '${hit.name}', which is closed.`,
+    );
+  }
+}
+
+/** Whether a stored document path (`col/path`, `clawmem://col/path` or a file path) is in `names`. */
+export function pathInCollections(filepath: string, names: readonly string[]): boolean {
+  if (names.length === 0) return false;
+  if (isAbsolute(filepath)) {
+    return listCollections().some(
+      (col) => includesName(names, col.name) && filepath.startsWith(`${col.path}${sep}`),
+    );
+  }
+  return includesName(names, filepath.replace(/^clawmem:\/\//, "").split("/")[0]!);
 }
 
 // =============================================================================
@@ -148,14 +246,14 @@ export function refuseWhileClosed(db: Database, what: string): void {
   if (closed.length > 0) throw new ClosedCollectionError(closedMessage(closed, what));
 }
 
-/** ` AND <column> NOT IN (...)` for a query of its own; empty when nothing is left out. */
+/** ` AND <column> NOT IN (...)`, in any spelling; empty when nothing is left out. */
 export function leaveOutSql(
   column: string,
   leaveOut: readonly string[],
 ): { sql: string; params: string[] } {
   if (leaveOut.length === 0) return { sql: "", params: [] };
   return {
-    sql: ` AND ${column} NOT IN (${leaveOut.map(() => "?").join(",")})`,
+    sql: ` AND ${column} COLLATE NOCASE NOT IN (${leaveOut.map(() => "?").join(",")})`,
     params: [...leaveOut],
   };
 }
@@ -171,7 +269,7 @@ export function refuseOwnCollection(db: Database): void {
 /** A document's path for a log line: hidden when its collection is closed, or when that is unknown. */
 export function shownPath(db: Database, collection: string, path: string): string {
   try {
-    return closedCollections(db).includes(collection) ? "(closed collection)" : path;
+    return includesName(closedCollections(db), collection) ? "(closed collection)" : path;
   } catch {
     return "(path not shown)";
   }

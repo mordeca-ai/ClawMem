@@ -62,7 +62,11 @@ function atTime<T>(ms: number, fn: () => T): T {
   }
 }
 
-export function seedDoc(store: Store, d: Seed, day: number = GOLDEN_DAY): { id: number; hash: string } {
+export function seedDoc(
+  store: Store,
+  d: Seed,
+  day: number = GOLDEN_DAY,
+): { id: number; hash: string } {
   const hash = hashContent(d.body);
   const at = new Date(day - (d.daysOld ?? 0) * 86_400_000).toISOString();
   store.insertContent(hash, d.body, at);
