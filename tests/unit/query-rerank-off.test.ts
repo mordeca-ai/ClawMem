@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
+import { servePort } from "../helpers/serve-port.ts";
 
 // ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
 setDefaultTimeout(0);
@@ -69,13 +70,7 @@ beforeAll(async () => {
   serve = Bun.spawn([process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", "0"], {
     cwd: REPO_ROOT, env: env(), stdout: "pipe", stderr: "ignore",
   });
-  let out = "";
-  for await (const chunk of serve.stdout as ReadableStream<Uint8Array>) {
-    out += new TextDecoder().decode(chunk);
-    const port = out.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
-    if (port) { base = `http://127.0.0.1:${port}`; break; }
-  }
-  expect(base, `serve ended without a port: ${out}`).not.toBe("");
+  base = `http://127.0.0.1:${await servePort(serve)}`;
 });
 
 afterAll(() => {

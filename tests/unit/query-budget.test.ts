@@ -14,6 +14,7 @@ import {
   withinBudget,
 } from "../../src/query-budget.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+import { servePort } from "../helpers/serve-port.ts";
 
 /**
  * master-harness-vn4rz.134 — one whole-request budget for POST /query.
@@ -417,16 +418,13 @@ async function withServe(
   extra: Record<string, string>,
   fn: (s: Serve) => Promise<void>,
 ): Promise<void> {
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
-  const port = probe.port as number;
-  probe.stop(true);
   const proc = Bun.spawn(
-    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", String(port)],
-    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "ignore", stderr: "pipe" },
+    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", "0"],
+    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "pipe", stderr: "pipe" },
   );
   const stderr = new Response(proc.stderr).text();
   let stoppedByUs = false;
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await servePort(proc, stderr)}`;
   try {
     // No wall-clock bound on start-up (ADR-0213): a serve that never comes up either exits, which
     // ends this loop with its stderr, or hangs, which the lander's freeze watchdog catches.
