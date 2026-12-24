@@ -424,7 +424,8 @@ function serveEnv(extra: Record<string, string>): Record<string, string> {
   };
 }
 
-type Timing = { counts: Record<string, number>; stages: Record<string, { start_ms: number; ms: number }> };
+/** `startup_ms` (the pipeline's start) and every `start_ms` count from the serve's own process start. */
+type Timing = { startup_ms: number; counts: Record<string, number>; stages: Record<string, { start_ms: number; ms: number }> };
 type Hit = { file: string; searchScore: number };
 type Reply = { status: number; body: any; ms: number };
 
@@ -433,7 +434,7 @@ type Serve = {
   /** Headers go out now and the body `bodyDelayMs` later: the request has arrived but is unread. */
   postSlowBody: (query: string, bodyDelayMs: number) => Promise<Reply>;
   timings: () => Promise<Timing[]>;
-  /** Resolves when the serve's main thread has answered a request sent after every earlier one. */
+  /** Resolves when the serve's main thread has answered a request of no cost. */
   health: () => Promise<void>;
   /** The serve's stderr, once it has been stopped. */
   log: () => Promise<string>;
@@ -950,7 +951,8 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
         await sleep(1000);
         const bSentAt = performance.now() - t0;
         const bReply = s.post(Q_RERANK);
-        await s.health(); // B has reached the serve by now, however slow the host is
+        // B has reached the serve once later requests are answered, one after the other, however slow the host is.
+        for (let i = 0; i < 3; i++) await s.health();
         const bThereAt = performance.now() - t0;
         const b = await bReply;
         const ra = await a;
@@ -961,7 +963,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
         // FTS ended this long after A arrived, so B waited at least that minus the moment B was there. A
         // stamp made late (after the stall, or at B's turn) reads about 0. A slow host only makes the
         // expected wait shorter; half of it separates the two.
-        const aFtsEnd = tA!.counts.query_queue_wait_ms! + tA!.stages.fts!.start_ms + tA!.stages.fts!.ms;
+        const aFtsEnd = tA!.counts.query_queue_wait_ms! + (tA!.stages.fts!.start_ms - tA!.startup_ms) + tA!.stages.fts!.ms;
         expect(tB!.counts.query_queue_wait_ms).toBeGreaterThanOrEqual((aFtsEnd - bThereAt) / 2);
         expect(bSentAt).toBeGreaterThanOrEqual(900); // B really was sent while A's stall was on
         // The bug: FTS on the main thread cannot be cut, so A answers after the whole stall with
