@@ -333,13 +333,15 @@ async function main() {
           `${w.textChanged} text changed, ${w.valuesChanged} values changed, ` +
           `${w.movedToPrivate} moved to private, ${w.severalRows} with several rows for one path, ` +
           `${w.vectorsMissing} vectors missing, ${w.textMissing} text missing, ` +
-          `${w.unreadable} not readable at first; ${d.leftOut} left out (--month, --limit or not readable)`);
+          `${w.unreadable} not readable at first; ${d.leftOut} left out (--month, --limit)`);
         const cols = Object.entries(d.changedColumns).sort();
         if (cols.length) console.log(`  columns that differ: ${cols.map(([k, v]) => `${k}=${v}`).join(", ")}`);
         console.log(
           `  private documents with a copy in the open database: ${d.openCopies}; ` +
           `files read in ${(d.readMs / 1000).toFixed(1)}s, compared in ${(d.compareMs / 1000).toFixed(1)}s`);
       } else console.log("  full load: every file written, nothing compared");
+      // Always printed: above 0 the caller must come back (tools/clawmem-pg-reindex reads it).
+      console.log(`  ${s.leftForNextRun} left for the next run (not readable, or changed while this one ran)`);
       console.log("  per-partition:");
       for (const [k, v] of Object.entries(s.perMonth).sort())
         console.log(`    ${k.padEnd(32)} ${String(v).padStart(7)}`);

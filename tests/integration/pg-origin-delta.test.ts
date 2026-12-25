@@ -350,7 +350,7 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     expect((await load()).delta).toMatchObject({ unchanged: 9, written: REASONS_ZERO });
   }, T);
 
-  it("what cannot be compared or read is never called unchanged", async () => {
+  it("what cannot be compared is never called unchanged", async () => {
     await base();
     // YAML reads this as a date; what the driver makes of it in a text column depends on the host.
     put("2026/09/open-d__c00.md", chunk("open-d", 0, "assistant: d").replace("cwd: /synthetic/work", "cwd: 2026-01-01"));
@@ -359,18 +359,72 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
       await db.open.query(`UPDATE origin_documents SET cwd = ${stored} WHERE path LIKE '%open-d%'`);
       expect((await load()).delta).toMatchObject({ unchanged: 9, written: only({ valuesChanged: 1 }), changedColumns: { cwd: 1 } });
     }
-    // Unreadable: not unchanged, not written, and its row is left alone.
-    const file = join(root, "2026/09/open-a__c00.md");
-    const before = await rows("open", "SELECT xmin::text AS x FROM origin_documents WHERE path LIKE '%open-a__c00%'");
+  }, T);
+
+  it("a private chunk that cannot be read does not open its session: the load stops and writes nothing", async () => {
+    await base();
+    // One private chunk of three; without it the other two look open.
+    const file = join(root, "2026/09/priv-p__c01.md");
+    put("2026/09/open-new__c00.md", chunk("open-new", 0, "assistant: new"));
+    const before = await physical();
     chmodSync(file, 0o000);
     try {
-      for (const dryRun of [true, false]) {
-        expect((await load({ dryRun })).delta).toMatchObject({ unchanged: 8, leftOut: 1, written: only({ valuesChanged: 1 }) });
+      for (const opts of [{}, { dryRun: true }, { full: true }]) {
+        await expect(load(opts)).rejects.toThrow("1 of 10 files of monchujo cannot be read. Nothing was written");
+        expect(await physical()).toEqual(before);
       }
     } finally {
       chmodSync(file, 0o644);
     }
-    expect(await rows("open", "SELECT xmin::text AS x FROM origin_documents WHERE path LIKE '%open-a__c00%'")).toEqual(before);
+    // Readable again, the next run has it all.
+    expect(await load()).toMatchObject({ recordsWritten: 1, leftForNextRun: 0 });
+    expect(await count("open", "origin_documents WHERE path LIKE '%priv-p%'")).toBe(0);
+  }, T);
+
+  it("without private sessions an unreadable file is left alone and counted, the others are written", async () => {
+    await base();
+    const collection = "synthetic-plain";
+    await load({ collection });
+    const path = "2026/09/open-a__c00.md";
+    const row = () => rows("open", "SELECT xmin::text AS x FROM origin_documents WHERE collection = $1 AND path = $2", [collection, path]);
+    const before = await row();
+    put("2026/09/open-new__c00.md", chunk("open-new", 0, "assistant: new"));
+    chmodSync(join(root, path), 0o000);
+    try {
+      for (const dryRun of [true, false]) {
+        const s = await load({ collection, dryRun });
+        expect(s).toMatchObject({ leftForNextRun: 1, delta: { unchanged: 8, leftOut: 0, written: only({ new: 1 }) } });
+      }
+      expect(await load({ collection, full: true })).toMatchObject({ recordsWritten: 9, leftForNextRun: 1 });
+    } finally {
+      chmodSync(join(root, path), 0o644);
+    }
+    expect(await row()).toEqual(before);
+    expect(await load({ collection })).toMatchObject({ recordsWritten: 0, leftForNextRun: 0, delta: { unchanged: 10 } });
+  }, T);
+
+  it("a file that changes while the load runs is not written under the old verdict, and the next run has it", async () => {
+    for (const full of [false, true]) {
+      await wipe();
+      await base();
+      const path = "2026/09/open-n__c00.md";
+      put(path, chunk("open-n", 0, "assistant: harmless"));
+      const secret = chunk("open-n", 0, PRIVATE_LINE);
+      const s = await load({
+        full,
+        // The capture rewrites the file after the reading pass, before it is written.
+        readRaw: abs => {
+          if (abs.endsWith(path)) writeFileSync(abs, secret);
+          return readFileSync(abs, "utf-8");
+        },
+      });
+      expect(s).toMatchObject({ recordsWritten: full ? 9 : 0, leftForNextRun: 1 });
+      if (!full) expect(s.delta!.leftOut).toBe(0);
+      expect(await count("open", "content WHERE hash = $1", [hashContent(secret)])).toBe(0);
+      expect(await load()).toMatchObject({ recordsWritten: 1, leftForNextRun: 0 });
+      expect(await count("open", "content WHERE hash = $1", [hashContent(secret)])).toBe(0);
+      expect(await count("priv", "origin_documents WHERE path = $1", [path])).toBe(1);
+    }
   }, T);
 
   it("vectors missing for one checksum: embedded again, unless embedding is off", async () => {
@@ -568,8 +622,11 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     const real = run();
     expect(real.out.match(summary)?.slice(1)).toEqual(["monchujo", "1", "10", "0", "0", "0"]);
     expect(real.out).toContain("9 unchanged; written: 1 new,");
+    // The form tools/clawmem-pg-reindex reads (_ORIGIN_LEFT_RE), in every kind of run.
+    for (const out of [dry.out, real.out]) expect(out).toMatch(/^  0 left for the next run \(/m);
     const full = run("--full");
     expect(full.out.match(summary)?.slice(1, 4)).toEqual(["monchujo", "10", "10"]);
+    expect(full.out).toMatch(/^  0 left for the next run \(/m);
     expect(run("--full", "--dry-run").code).toBe(1);
   }, T);
 });

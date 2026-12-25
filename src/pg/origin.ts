@@ -52,7 +52,7 @@ import {
 } from "./write.ts";
 import { resolveVault, type Vault } from "./vaults.ts";
 import {
-  classifyText, isContentClassified, SessionClassifier, sessionKeyFor, type SessionVerdict,
+  isContentClassified, SessionClassifier, sessionKeyFor, type SessionVerdict,
 } from "./classify.ts";
 import { embedInputFingerprint } from "../embed-fingerprint.ts";
 
@@ -240,6 +240,12 @@ export interface OriginLoadStats {
   ambiguousSessions: number;
   /** What the sfw residue removal deleted for nsfw-routed documents. */
   sfwResidueRemoved: SfwResidueRemoved;
+  /**
+   * Files this run had to leave alone: not readable, or not the text the reading
+   * pass saw. Above 0 the collection is NOT fully loaded, whatever else is said,
+   * and the caller must come back.
+   */
+  leftForNextRun: number;
   /** What the comparison found; null for a `full` load, which compares nothing. */
   delta: OriginDeltaStats | null;
   wallClockMs: number;
@@ -273,7 +279,7 @@ export interface OriginDeltaStats {
   unchanged: number;
   /** Written (dry run: would be written), by reason. */
   written: Record<OriginWriteReason, number>;
-  /** Not unchanged, but left out by --month / --limit or not readable. */
+  /** Not unchanged, but left out by --month / --limit. */
   leftOut: number;
   /** Which columns differ, over the files with "textChanged" or "valuesChanged". */
   changedColumns: Record<string, number>;
@@ -1118,23 +1124,30 @@ export function originRowDifferences(expected: OriginRowValues, row: StoredOrigi
   return out;
 }
 
+/** What the reading pass knows of the files it could read. */
+interface OriginPrePass {
+  sessionOf: Map<string, string>;
+  /** hashContent of the text each verdict was taken from. */
+  hashOf: Map<string, string>;
+  verdicts: Map<string, SessionVerdict>;
+}
+
 /**
  * The classification PRE-PASS (master-harness-vn4rz.66): one verdict per session
  * over EVERY file the pattern matches, plus each file's session key. Streams the
  * files through SessionClassifier so no transcript text is retained.
  */
-export function classifyOriginFiles(
-  root: string,
-  files: string[],
-): { sessionOf: Map<string, string>; verdicts: Map<string, SessionVerdict> } {
+export function classifyOriginFiles(root: string, files: string[]): OriginPrePass {
   const sc = new SessionClassifier();
   const sessionOf = new Map<string, string>();
+  const hashOf = new Map<string, string>();
   for (const rel of files) {
     let raw: string;
     try { raw = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
     sessionOf.set(rel, sc.add({ rel, raw, sessionId: frontmatterSessionId(rawFrontmatter(raw)) }));
+    hashOf.set(rel, hashContent(raw));
   }
-  return { sessionOf, verdicts: sc.verdicts() };
+  return { sessionOf, hashOf, verdicts: sc.verdicts() };
 }
 
 /** One session in the `origin-classify` report. Content-free by construction. */
@@ -1268,6 +1281,19 @@ export async function removeSfwResidue(
 // files are read once, the database is asked once, and only what is not there as
 // it would be written goes through the write path below, which is unchanged.
 // ---------------------------------------------------------------------------
+
+/**
+ * A session is private because of what ONE of its files says. When that file is
+ * the one that cannot be read, the others look open and would be written to the
+ * open database. Which session an unread file belongs to is not known either, so
+ * the whole load stops, before it has written anything.
+ */
+function requireAllRead(collection: string, files: number, read: number): void {
+  if (read === files) return;
+  throw new Error(
+    `origin-load: ${files - read} of ${files} files of ${collection} cannot be read. Nothing was ` +
+    "written: without them it is not certain which sessions are private");
+}
 
 /** Where a file's row belongs, and what the file says. */
 interface SurveyedFile {
@@ -1471,6 +1497,7 @@ export async function loadOriginCollection(
     hashesAlreadyEmbedded: 0, fragmentsEmbedded: 0, embedFailures: 0,
     classifiedNsfwDocs: 0, classifiedNsfwSessions: 0, ambiguousSessions: 0,
     sfwResidueRemoved: { originRows: 0, contentRows: 0, vectorRows: 0 },
+    leftForNextRun: 0,
     delta: null,
     wallClockMs: 0,
   };
@@ -1487,9 +1514,11 @@ export async function loadOriginCollection(
   // The pre-pass walks EVERY matched file, ignoring --month/--limit, so a
   // session's verdict never depends on which of its chunks this run selected.
   const classified = isContentClassified(opts.collection) && vault === "sfw";
-  let pre: { sessionOf: Map<string, string>; verdicts: Map<string, SessionVerdict> } =
-    { sessionOf: new Map(), verdicts: new Map() };
-  if (classified && opts.full) pre = classifyOriginFiles(opts.root, files);
+  let pre: OriginPrePass = { sessionOf: new Map(), hashOf: new Map(), verdicts: new Map() };
+  if (classified && opts.full) {
+    pre = classifyOriginFiles(opts.root, files);
+    requireAllRead(opts.collection, files.length, pre.sessionOf.size);
+  }
   const nsfwSessionsWritten = new Set<string>();
   const ambiguousSessionsWritten = new Set<string>();
   const residue: { rel: string; hash: string }[] = [];
@@ -1509,6 +1538,7 @@ export async function loadOriginCollection(
       frontmatterMap: opts.frontmatterMap, classified,
       onProgress: m => log(`[${opts.collection}] ${m}`),
     });
+    if (classified) requireAllRead(opts.collection, files.length, surveyed.size);
     const readMs = Date.now() - t0;
     const placed = new Map<string, PlacedFile>();
     for (const [rel, f] of surveyed) {
@@ -1564,8 +1594,12 @@ export async function loadOriginCollection(
         continue;
       }
       if (!opts.dryRun) continue;
-      const at = f?.record.authoredAt ?? null;
-      if (!f || (opts.limit !== undefined && wouldWrite >= opts.limit)
+      if (!f) {
+        stats.leftForNextRun++;
+        continue;
+      }
+      const at = f.record.authoredAt;
+      if ((opts.limit !== undefined && wouldWrite >= opts.limit)
           || (opts.month && (!at || utcMonthKey(at) !== `${opts.month}-01`))) {
         d.leftOut++;
         continue;
@@ -1586,7 +1620,8 @@ export async function loadOriginCollection(
       return stats;
     }
     pre = {
-      sessionOf: new Map([...surveyed].map(([rel, f]) => [rel, f.sessionKey])), verdicts,
+      sessionOf: new Map([...surveyed].map(([rel, f]) => [rel, f.sessionKey])),
+      hashOf: new Map([...surveyed].map(([rel, f]) => [rel, f.record.hash])), verdicts,
     };
   }
 
@@ -1656,10 +1691,19 @@ export async function loadOriginCollection(
     let raw: string;
     try {
       raw = opts.readRaw ? opts.readRaw(join(opts.root, rel)) : readFileSync(join(opts.root, rel), "utf-8");
-    } catch { continue; }
+    } catch {
+      stats.leftForNextRun++;
+      continue;
+    }
 
     const { record, body } = deriveOriginRecord(raw, rel, opts);
     const { hash, title, authoredAt, recordType, recordTypeRaw: rtRaw } = record;
+    // Not the text the verdict was taken from: what is private in it now would go
+    // where the older text belonged. The next run reads it anew.
+    if (classified && pre.hashOf.get(rel) !== hash) {
+      stats.leftForNextRun++;
+      continue;
+    }
 
     // The one-month smoke arm. Filtering AFTER the timestamp resolve, so
     // `--month` selects on the same key the partition routes on.
@@ -1683,13 +1727,9 @@ export async function loadOriginCollection(
     let verdict: SessionVerdict | undefined;
     let sessionKey = "";
     if (classified) {
-      sessionKey = pre.sessionOf.get(rel) ?? sessionKeyFor(rel, frontmatterSessionId({ session_id: record.sessionId }));
-      verdict = pre.verdicts.get(sessionKey);
-      if (!verdict) {
-        // The file appeared between the pre-pass and now: judge it alone.
-        const c = classifyText(raw);
-        verdict = { vault: c.private.length ? "nsfw" : "sfw", private: c.private, ambiguous: c.ambiguous };
-      }
+      // Both are there: every file was read in the pre-pass, or the load has stopped.
+      sessionKey = pre.sessionOf.get(rel)!;
+      verdict = pre.verdicts.get(sessionKey)!;
       docVault = resolveVault(opts.collection, rel, verdict.vault);
     }
     if (recordType === "unknown" && rtRaw) {
@@ -1814,7 +1854,7 @@ export async function loadOriginCollection(
   await flush(true);
   if (delta) {
     const notUnchanged = files.filter(rel => delta.reasonOf.has(rel)).length;
-    stats.delta!.leftOut = notUnchanged - stats.recordsWritten;
+    stats.delta!.leftOut = notUnchanged - stats.recordsWritten - stats.leftForNextRun;
   }
   stats.classifiedNsfwSessions = nsfwSessionsWritten.size;
   stats.ambiguousSessions = ambiguousSessionsWritten.size;
