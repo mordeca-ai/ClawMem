@@ -1438,7 +1438,7 @@ const STORED_ROWS_PER_FETCH = 5_000;
  * Every row a collection has in one database, page by page, in one READ ONLY
  * snapshot. The existence checks answer from the primary keys of `content` and
  * `content_vectors`. Each text is read inside the database, to compare it with
- * its checksum (77,149 texts: under 3 s, 2026-12-25); none comes here, and no vector does. `textOf` asks, in the
+ * its checksum (all 77,149: about 27 s of a 132 s run, 2026-12-25); none comes here, and no vector does. `textOf` asks, in the
  * same snapshot, which of these checksums have their text in this database.
  */
 async function readStoredOrigin(
