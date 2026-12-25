@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "bun:test";
 import pg from "pg";
 import { assertNotProductionDatabase, PG_TEST_SETUP_TIMEOUT_MS, PG_TEST_TEARDOWN_TIMEOUT_MS } from "./pg-test-schema.ts";
-import { readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "fs";
+import { chmodSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomBytes } from "crypto";
@@ -340,6 +340,29 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     await base();
     await db.open.query(`UPDATE origin_documents SET provenance = jsonb_set(provenance, '{assigned_at}', '"2020-01-01T00:00:00Z"')`);
     expect((await load()).delta).toMatchObject({ unchanged: 9, written: REASONS_ZERO });
+  }, T);
+
+  it("what cannot be compared or read is never called unchanged", async () => {
+    await base();
+    // YAML reads this as a date; what the driver makes of it in a text column depends on the host.
+    put("2026/09/open-d__c00.md", chunk("open-d", 0, "assistant: d").replace("cwd: /synthetic/work", "cwd: 2026-01-01"));
+    await load();
+    for (const stored of ["cwd", "NULL"]) {
+      await db.open.query(`UPDATE origin_documents SET cwd = ${stored} WHERE path LIKE '%open-d%'`);
+      expect((await load()).delta).toMatchObject({ unchanged: 9, written: only({ valuesChanged: 1 }), changedColumns: { cwd: 1 } });
+    }
+    // Unreadable: not unchanged, not written, and its row is left alone.
+    const file = join(root, "2026/09/open-a__c00.md");
+    const before = await rows("open", "SELECT xmin::text AS x FROM origin_documents WHERE path LIKE '%open-a__c00%'");
+    chmodSync(file, 0o000);
+    try {
+      for (const dryRun of [true, false]) {
+        expect((await load({ dryRun })).delta).toMatchObject({ unchanged: 8, leftOut: 1, written: only({ valuesChanged: 1 }) });
+      }
+    } finally {
+      chmodSync(file, 0o644);
+    }
+    expect(await rows("open", "SELECT xmin::text AS x FROM origin_documents WHERE path LIKE '%open-a__c00%'")).toEqual(before);
   }, T);
 
   it("vectors missing for one checksum: embedded again, unless embedding is off", async () => {
