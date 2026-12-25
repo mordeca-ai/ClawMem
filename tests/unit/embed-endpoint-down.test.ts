@@ -222,17 +222,32 @@ describe("the server is there and one text is bad", () => {
     expect(Object.values(v.rows())).toEqual([GOOD, GOOD, GOOD]);
   });
 
-  it("a server that takes the probes and refuses every document is at fault, not the documents", async () => {
-    const v = new Vault("a.md", "b.md", "c.md", "d.md");
+  for (const count of [1, 2, 4]) {
+    it(`a server that takes short probes and refuses documents is at fault, ${count} on the list`, async () => {
+      const v = new Vault(...["a.md", "b.md", "c.md", "d.md"].slice(0, count));
+      v.batch = "50";
+      let asked = 0;
+      const s = server((_, batch) => { if (batch) asked++; return batch ? new Response("model broken", { status: 500 }) : undefined; });
+      for (let i = 0; i < 3; i++) {
+        const r = await v.embed(s.url);
+        expect(r.err).toContain(`answers, but refuses every text. ${count} document(s) stay on the list`);
+        expect(r.code).toBe(1);
+      }
+      await s.stop();
+      expect(Object.values(v.rows())).toEqual(Array(count).fill(WAITS));
+      expect(asked).toBe(3 * (1 + Math.min(count, 3) + 1)); // the batch, at most three single ones, the good text
+    });
+  }
+
+  it("bad texts that are alone on the list are given up all the same", async () => {
+    const v = new Vault("bad1.md", "bad2.md", "bad3.md", "bad4.md");
     v.batch = "50";
-    const s = server((_, batch) => batch ? new Response("model broken", { status: 500 }) : undefined);
-    for (let i = 0; i < 3; i++) {
-      const r = await v.embed(s.url);
-      expect(r.err).toContain("answers, but refuses every text. 4 document(s) stay on the list");
-      expect(r.code).toBe(1);
-    }
+    const s = server(texts => texts.some(t => t.includes(POISON)) ? new Response("no", { status: 400 }) : undefined);
+    for (let i = 0; i < 3; i++) await v.embed(s.url);
+    const r = await v.embed(s.url);
     await s.stop();
-    expect(Object.values(v.rows())).toEqual([WAITS, WAITS, WAITS, WAITS]);
+    expect(Object.values(v.rows())).toEqual(Array(4).fill("failed 3"));
+    expect(r.out).toContain("4 document(s) given up");
   });
 });
 

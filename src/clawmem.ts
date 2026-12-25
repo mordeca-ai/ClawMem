@@ -570,6 +570,10 @@ export function buildDocEmbedTask(
 }
 
 /** Minimal shape of an embed-batch-capable LLM client, for injection in tests. */
+/** Plain prose of the size of a document fragment. A server that does not embed this is at fault. */
+const KNOWN_GOOD_DOCUMENT = Array.from({ length: 25 }, (_, i) =>
+  `Section ${i + 1}. The archive keeps notes about gardens, bridges and weather, each with a date.`).join("\n");
+
 export type BatchedEmbedLLM = {
   embedBatch: (texts: string[]) => Promise<(import("./llm.ts").EmbeddingResult | null)[]>;
   lastBatchTokens: number;
@@ -593,8 +597,8 @@ export type BatchedEmbedOptions = {
   /**
    * Asked when a batch brings back nothing at all. No → the run stops and the documents it
    * had begun get their attempt back. Yes → the texts go again one by one, so that a single
-   * bad one does not fail its neighbours. When every one of them fails, and they come from
-   * several documents, the server is at fault and not the texts: as for No (master-harness-vn4rz.165).
+   * bad one does not fail its neighbours. While none gets through, KNOWN_GOOD_DOCUMENT decides
+   * whether the texts are at fault or the server: then as for No (master-harness-vn4rz.165).
    */
   endpointAnswers?: () => Promise<boolean>;
 };
@@ -740,9 +744,11 @@ export async function runBatchedEmbed(
         const one = (await llm.embedBatch([text]))[0] ?? null;
         if (!one && !(await opts.endpointAnswers())) { endpointLost = "gone"; break; }
         results.push(one);
+        // Asked once, after the third refusal in a row (or the last text): a server that hangs
+        // on every document is found after three of them and not after fifty.
+        if (results.length === Math.min(3, chunk.length) && !results.some(r => r)
+          && !(await llm.embedBatch([KNOWN_GOOD_DOCUMENT]))[0]) { endpointLost = "refuses"; break; }
       }
-      const sick = !results.some(r => r) && new Set(chunk.map(item => item.docIdx)).size >= 3;
-      if (!endpointLost && sick) endpointLost = "refuses";
       if (endpointLost) break;
     }
     const reqMs = Date.now() - reqStart;
