@@ -1019,6 +1019,19 @@ export interface OriginRecord {
   cwd: unknown;
   gitBranch: unknown;
   agentVersion: unknown;
+  /** How many vectors its text gets: seq 0 up to this, without a gap (master-harness-vn4rz.164). */
+  fragments: number;
+}
+
+/** The parts a document is embedded in. One home, so that "all there" and what is embedded agree. */
+function originFragments(body: string, title: string): Fragment[] {
+  return splitDocument(body, { title });
+}
+
+/** Which parts have no vector. A document with one missing part is not embedded, only begun. */
+export function missingFragments(expected: number, storedSeqs: number[]): number[] {
+  const there = new Set(storedSeqs);
+  return Array.from({ length: expected }, (_, i) => i).filter(i => !there.has(i));
 }
 
 export function deriveOriginRecord(
@@ -1032,11 +1045,13 @@ export function deriveOriginRecord(
   const m = rawFrontmatter(raw);
   const { authoredAt, source } = resolveAuthoredAt(m);
   const { recordType, raw: recordTypeRaw } = narrowRecordType(m.content_type as string | undefined);
+  const title = meta.title ?? extractTitle(raw, rel);
   return {
     body,
     record: {
       hash: hashContent(raw),
-      title: meta.title ?? extractTitle(raw, rel),
+      title,
+      fragments: originFragments(body, title).length,
       authoredAt, source, recordType, recordTypeRaw,
       sessionId: m.session_id ?? null,
       chunkIndex: m.chunk_index ?? null, chunkCount: m.chunk_count ?? null,
@@ -1097,7 +1112,8 @@ export interface StoredOriginRow {
   provenance: unknown;
   /** The text is there and is the one of its checksum, and the row has its search entry. */
   has_text: boolean;
-  has_vectors: boolean;
+  /** The parts that have a vector; null when nobody asked. */
+  vector_seqs: number[] | null;
   [column: string]: unknown;
 }
 
@@ -1459,8 +1475,8 @@ async function readStoredOrigin(
                 SELECT 1 FROM content t WHERE t.hash = o.hash
                    AND encode(sha256(convert_to(t.doc, 'UTF8')), 'hex') = o.hash) AS has_text,
               ${opts.askVectors
-                ? "EXISTS (SELECT 1 FROM content_vectors v WHERE v.hash = o.hash)"
-                : "true"} AS has_vectors
+                ? "ARRAY(SELECT v.seq FROM content_vectors v WHERE v.hash = o.hash)"
+                : "NULL::int[]"} AS vector_seqs
          FROM origin_documents o
         WHERE o.collection = $1`,
       [collection],
@@ -1491,7 +1507,7 @@ interface OriginDelta {
 /**
  * Compare every file with the database it belongs to. A file is unchanged only
  * when that database has exactly ONE row for its path, the row is what the file
- * would write, and its text and its vectors are there.
+ * would write, and its text and ALL its vectors are there.
  *
  * For the files of the PRIVATE database the open one is asked too, changed or
  * not: an open copy that was left behind has to go even when nothing is written.
@@ -1539,7 +1555,7 @@ async function compareWithStored(
         columns.includes("hash") ? "textChanged"
         : columns.length > 0 ? "valuesChanged"
         : !row.has_text ? "textMissing"
-        : !row.has_vectors ? "vectorsMissing"
+        : row.vector_seqs && missingFragments(file.record.fragments, row.vector_seqs).length > 0 ? "vectorsMissing"
         : null;
       state.set(row.path, { rows: 1, reason, columns });
     });
@@ -1573,7 +1589,29 @@ async function compareWithStored(
  * — an unnamed ON CONFLICT in Postgres binds to whatever index the planner
  * picks, which is how an upsert silently updates the wrong row).
  */
-export async function loadOriginCollection(
+export async function loadOriginCollection(opts: OriginLoadOptions): Promise<OriginLoadStats> {
+  // A dry run writes nothing and may run beside a load.
+  if (opts.dryRun) return loadOriginCollectionUnlocked(opts);
+  // TWO LOADS AT ONCE (master-harness-vn4rz.164): one reads the files, the other moves a
+  // session to the private database, then the first writes its part of it to the open one.
+  // The lock belongs to this connection, so it is gone when the process dies.
+  const vault: Vault = opts.vault ?? "sfw";
+  return withClient(vault, async c => {
+    const key = `clawmem origin-load ${opts.collection}`;
+    const { rows } = await c.query<{ free: boolean }>(
+      "SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS free", [key]);
+    if (!rows[0]!.free) {
+      throw new Error(`origin-load: another load of ${opts.collection} is running; nothing was done`);
+    }
+    try {
+      return await loadOriginCollectionUnlocked(opts);
+    } finally {
+      await c.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [key]);
+    }
+  });
+}
+
+async function loadOriginCollectionUnlocked(
   opts: OriginLoadOptions,
 ): Promise<OriginLoadStats> {
   const t0 = Date.now();
@@ -1926,19 +1964,21 @@ export async function loadOriginCollection(
     if (!hashesDone.has(doneKey)) {
       hashesDone.add(doneKey);
       // EMBED-INCREMENTAL. The vectors key on the content hash, so a hash the
-      // vault already holds vectors for needs nothing. This is what makes the
+      // vault already holds ALL vectors for needs nothing. This is what makes the
       // 13,723-row migration cost ZERO embed calls -- and it is checked against
       // the database rather than assumed from "we reindexed it earlier". The
       // coverage read goes to the vault THIS document routes to.
+      // Until master-harness-vn4rz.164 one vector was enough, so a document whose
+      // fifth part had failed was never completed. Only what is missing is embedded.
       const { rows } = await withClient(docVault, c =>
-        c.query<{ n: string }>(
-          "SELECT count(*)::text AS n FROM content_vectors WHERE hash = $1", [hash]));
-      if (Number(rows[0]!.n) > 0) { stats.hashesAlreadyEmbedded++; continue; }
+        c.query<{ seq: number }>("SELECT seq FROM content_vectors WHERE hash = $1", [hash]));
+      const missing = missingFragments(record.fragments, rows.map(r => r.seq));
+      if (missing.length === 0) { stats.hashesAlreadyEmbedded++; continue; }
       if (opts.skipEmbed) continue;
 
-      const fragments = splitDocument(body, { title });
+      const fragments = originFragments(body, title);
       const canonicalId = canonicalDocId(opts.collection, rel);
-      for (let seq = 0; seq < fragments.length; seq++) {
+      for (const seq of missing) {
         const frag = fragments[seq]!;
         pending.push({
           hash, seq, pos: frag.startLine,
