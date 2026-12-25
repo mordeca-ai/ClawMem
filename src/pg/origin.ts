@@ -246,6 +246,13 @@ export interface OriginLoadStats {
    * and the caller must come back.
    */
   leftForNextRun: number;
+  /** Sessions whose files no longer say "private", but which the private database already holds. */
+  keptPrivateSessions: number;
+  /**
+   * Counted anew at the end: rows of private sessions, and texts of private files that no open
+   * row needs, that are STILL in the open database. Null for a dry run.
+   */
+  openCopiesLeft: number | null;
   /** What the comparison found; null for a `full` load, which compares nothing. */
   delta: OriginDeltaStats | null;
   wallClockMs: number;
@@ -285,6 +292,8 @@ export interface OriginDeltaStats {
   changedColumns: Record<string, number>;
   /** Files of the private database that have a row or their text in the open one. */
   openCopies: number;
+  /** Open rows of a private session whose file is gone or renamed. */
+  openRowsWithoutFile: number;
   readMs: number;
   compareMs: number;
 }
@@ -1086,6 +1095,7 @@ export interface StoredOriginRow {
   path: string;
   authored_at: Date | string | null;
   provenance: unknown;
+  /** The text is there and is the one of its checksum, and the row has its search entry. */
   has_text: boolean;
   has_vectors: boolean;
   [column: string]: unknown;
@@ -1295,6 +1305,69 @@ function requireAllRead(collection: string, files: number, read: number): void {
     "written: without them it is not certain which sessions are private");
 }
 
+/** What the private database holds of a collection, whatever the files say today. */
+interface PrivateHolding {
+  paths: Set<string>;
+  sessions: Set<string>;
+  hashes: Set<string>;
+}
+
+async function readPrivateHolding(collection: string): Promise<PrivateHolding> {
+  return withTransaction("nsfw", async c => {
+    await c.query("SET TRANSACTION READ ONLY");
+    await assertVaultDatabase(c, "nsfw");
+    const { rows } = await c.query<{ path: string; hash: string; session_id: string | null }>(
+      "SELECT path, hash, session_id::text AS session_id FROM origin_documents WHERE collection = $1",
+      [collection]);
+    return {
+      paths: new Set(rows.map(r => r.path)),
+      sessions: new Set(rows.map(r => sessionKeyFor(r.path, r.session_id))),
+      hashes: new Set(rows.map(r => r.hash)),
+    };
+  });
+}
+
+/** Stands for the signals in a verdict that rests on the private database alone. */
+const KEPT_PRIVATE = "kept-private";
+
+/**
+ * ONCE PRIVATE, ALWAYS PRIVATE. The one chunk that made a session private can be
+ * deleted, emptied or given another session id; without this the rest of the
+ * session would look open and be written to the open database. So a session stays
+ * private as long as the private database holds one of its files. To open one, its
+ * private rows have to be removed first, by hand and on purpose. Returns how many
+ * verdicts this turned.
+ */
+function keepPrivateSessions(pre: OriginPrePass, held: PrivateHolding): number {
+  let kept = 0;
+  for (const [rel, key] of pre.sessionOf) {
+    const v = pre.verdicts.get(key)!;
+    if (v.vault === "nsfw" || !(held.paths.has(rel) || held.sessions.has(key))) continue;
+    pre.verdicts.set(key, { ...v, vault: "nsfw", private: [KEPT_PRIVATE] });
+    kept++;
+  }
+  return kept;
+}
+
+/**
+ * What of the private sessions is in the open database NOW. Reads the rows, not
+ * what this run believes it did, so it also sees rows whose file is gone.
+ */
+async function countOpenCopies(
+  collection: string, isPrivateRow: (path: string, sessionId: string | null) => boolean, privateHashes: string[],
+): Promise<number> {
+  return withTransaction("sfw", async c => {
+    await c.query("SET TRANSACTION READ ONLY");
+    await assertVaultDatabase(c, "sfw");
+    const { rows } = await c.query<{ path: string; session_id: string | null }>(
+      "SELECT path, session_id::text AS session_id FROM origin_documents WHERE collection = $1", [collection]);
+    const texts = await c.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE}`,
+      [privateHashes]);
+    return rows.filter(r => isPrivateRow(r.path, r.session_id)).length + Number(texts.rows[0]!.n);
+  });
+}
+
 /** Where a file's row belongs, and what the file says. */
 interface SurveyedFile {
   record: OriginRecord;
@@ -1364,7 +1437,8 @@ const STORED_ROWS_PER_FETCH = 5_000;
 /**
  * Every row a collection has in one database, page by page, in one READ ONLY
  * snapshot. The existence checks answer from the primary keys of `content` and
- * `content_vectors`; neither a text nor a vector is read. `textOf` asks, in the
+ * `content_vectors`. Each text is read inside the database, to compare it with
+ * its checksum (77,149 texts: under 3 s, 2026-12-25); none comes here, and no vector does. `textOf` asks, in the
  * same snapshot, which of these checksums have their text in this database.
  */
 async function readStoredOrigin(
@@ -1381,7 +1455,9 @@ async function readStoredOrigin(
       `DECLARE origin_stored NO SCROLL CURSOR FOR
        SELECT o.path, o.authored_at, o.provenance,
               ${textColumns.map(x => `o.${x}::text AS ${x}`).join(", ")},
-              EXISTS (SELECT 1 FROM content t WHERE t.hash = o.hash) AS has_text,
+              o.fts IS NOT NULL AND EXISTS (
+                SELECT 1 FROM content t WHERE t.hash = o.hash
+                   AND encode(sha256(convert_to(t.doc, 'UTF8')), 'hex') = o.hash) AS has_text,
               ${opts.askVectors
                 ? "EXISTS (SELECT 1 FROM content_vectors v WHERE v.hash = o.hash)"
                 : "true"} AS has_vectors
@@ -1408,6 +1484,8 @@ interface OriginDelta {
   changedColumns: Record<string, number>;
   /** Files of the private database with a row or their text in the open one. */
   openCopies: Set<string>;
+  /** Open rows of private sessions whose file is gone. */
+  openRowsWithoutFile: { rel: string; hash: string }[];
 }
 
 /**
@@ -1422,15 +1500,19 @@ async function compareWithStored(
   collection: string,
   files: string[],
   placed: Map<string, PlacedFile>,
-  opts: { askVectors: boolean; classified: boolean },
+  opts: {
+    askVectors: boolean; classified: boolean;
+    isPrivateRow: (path: string, sessionId: string | null) => boolean;
+  },
 ): Promise<OriginDelta> {
   const state = new Map<string, { rows: number; reason: OriginWriteReason | null; columns: string[] }>();
   const openRows = new Set<string>();
+  const openRowsWithoutFile: { rel: string; hash: string }[] = [];
   const vaults = new Set([...placed.values()].map(p => p.docVault));
   const privateHashes = opts.classified
     ? [...new Set([...placed.values()].filter(p => p.docVault === "nsfw").map(p => p.record.hash))]
     : [];
-  if (privateHashes.length > 0) vaults.add("sfw");
+  if (opts.classified) vaults.add("sfw");
 
   let openText = new Set<string>();
   for (const vault of vaults) {
@@ -1438,7 +1520,13 @@ async function compareWithStored(
       askVectors: opts.askVectors, textOf: vault === "sfw" ? privateHashes : undefined,
     }, row => {
       const file = placed.get(row.path);
-      if (!file) return; // A row whose file is gone. The loader has never touched those.
+      if (!file) {
+        // A row whose file is gone stays, unless its session is private and it lies open.
+        if (opts.classified && vault === "sfw" && opts.isPrivateRow(row.path, row.session_id as string | null)) {
+          openRowsWithoutFile.push({ rel: row.path, hash: row.hash as string });
+        }
+        return;
+      }
       if (file.docVault !== vault) {
         if (opts.classified && vault === "sfw") openRows.add(row.path);
         return;
@@ -1458,7 +1546,9 @@ async function compareWithStored(
     if (vault === "sfw") openText = text;
   }
 
-  const delta: OriginDelta = { reasonOf: new Map(), changedColumns: {}, openCopies: new Set() };
+  const delta: OriginDelta = {
+    reasonOf: new Map(), changedColumns: {}, openCopies: new Set(), openRowsWithoutFile,
+  };
   for (const rel of files) {
     const file = placed.get(rel);
     if (!file) { delta.reasonOf.set(rel, "unreadable"); continue; }
@@ -1498,6 +1588,8 @@ export async function loadOriginCollection(
     classifiedNsfwDocs: 0, classifiedNsfwSessions: 0, ambiguousSessions: 0,
     sfwResidueRemoved: { originRows: 0, contentRows: 0, vectorRows: 0 },
     leftForNextRun: 0,
+    keptPrivateSessions: 0,
+    openCopiesLeft: null,
     delta: null,
     wallClockMs: 0,
   };
@@ -1519,6 +1611,17 @@ export async function loadOriginCollection(
     pre = classifyOriginFiles(opts.root, files);
     requireAllRead(opts.collection, files.length, pre.sessionOf.size);
   }
+  const held: PrivateHolding = classified
+    ? await readPrivateHolding(opts.collection)
+    : { paths: new Set(), sessions: new Set(), hashes: new Set() };
+  stats.keptPrivateSessions = keepPrivateSessions(pre, held);
+  // By the session of the row, and by the path: a file can have changed its session since.
+  const isPrivateRow = (path: string, sessionId: string | null): boolean => {
+    const own = pre.sessionOf.get(path);
+    if (own !== undefined) return pre.verdicts.get(own)!.vault === "nsfw";
+    const key = sessionKeyFor(path, sessionId);
+    return held.paths.has(path) || held.sessions.has(key) || pre.verdicts.get(key)?.vault === "nsfw";
+  };
   const nsfwSessionsWritten = new Set<string>();
   const ambiguousSessionsWritten = new Set<string>();
   const residue: { rel: string; hash: string }[] = [];
@@ -1540,6 +1643,11 @@ export async function loadOriginCollection(
     });
     if (classified) requireAllRead(opts.collection, files.length, surveyed.size);
     const readMs = Date.now() - t0;
+    pre = {
+      sessionOf: new Map([...surveyed].map(([rel, f]) => [rel, f.sessionKey])),
+      hashOf: new Map([...surveyed].map(([rel, f]) => [rel, f.record.hash])), verdicts,
+    };
+    if (classified) stats.keptPrivateSessions = keepPrivateSessions(pre, held);
     const placed = new Map<string, PlacedFile>();
     for (const [rel, f] of surveyed) {
       const verdict = classified ? verdicts.get(f.sessionKey) : undefined;
@@ -1549,12 +1657,13 @@ export async function loadOriginCollection(
       });
     }
     delta = await compareWithStored(
-      opts.collection, files, placed, { askVectors: !opts.skipEmbed, classified });
+      opts.collection, files, placed, { askVectors: !opts.skipEmbed, classified, isPrivateRow });
     const written = Object.fromEntries(
       ORIGIN_WRITE_REASONS.map(r => [r, 0])) as Record<OriginWriteReason, number>;
     const d: OriginDeltaStats = {
       dryRun: opts.dryRun === true, unchanged: 0, written, leftOut: 0,
       changedColumns: delta.changedColumns, openCopies: delta.openCopies.size,
+      openRowsWithoutFile: delta.openRowsWithoutFile.length,
       readMs, compareMs: Date.now() - t0 - readMs,
     };
     stats.delta = d;
@@ -1619,10 +1728,6 @@ export async function loadOriginCollection(
       stats.wallClockMs = Date.now() - t0;
       return stats;
     }
-    pre = {
-      sessionOf: new Map([...surveyed].map(([rel, f]) => [rel, f.sessionKey])),
-      hashOf: new Map([...surveyed].map(([rel, f]) => [rel, f.record.hash])), verdicts,
-    };
   }
 
   // Which (vault, month) pairs already have a partition, so the ensure call is
@@ -1843,14 +1948,26 @@ export async function loadOriginCollection(
         });
       }
       if (pending.length >= batchSize) {
+        // First what must not stay open: an embedder that fails here ends the run.
+        await flushResidue();
         await flush(false);
         log(`[${opts.collection}] ${stats.recordsWritten}/${files.length} records, ${stats.fragmentsEmbedded} fragments embedded`);
       }
     }
   }
+  // An open row without a file goes when its text is safe in the private database: a renamed
+  // file. Where the file was deleted this row is the only copy; it stays, and is counted below.
+  if (delta && delta.openRowsWithoutFile.length > 0) {
+    const safe = (await readPrivateHolding(opts.collection)).hashes;
+    residue.push(...delta.openRowsWithoutFile.filter(r => safe.has(r.hash)));
+  }
   // Residue first: the nsfw rows are already committed, so the sfw copies can go
   // even if the final embed flush below fails.
   await flushResidue();
+  if (classified) {
+    stats.openCopiesLeft = await countOpenCopies(opts.collection, isPrivateRow, [...pre.sessionOf]
+      .filter(([, key]) => pre.verdicts.get(key)!.vault === "nsfw").map(([rel]) => pre.hashOf.get(rel)!));
+  }
   await flush(true);
   if (delta) {
     const notUnchanged = files.filter(rel => delta.reasonOf.has(rel)).length;

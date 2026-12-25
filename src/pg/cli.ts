@@ -337,11 +337,16 @@ async function main() {
         const cols = Object.entries(d.changedColumns).sort();
         if (cols.length) console.log(`  columns that differ: ${cols.map(([k, v]) => `${k}=${v}`).join(", ")}`);
         console.log(
-          `  private documents with a copy in the open database: ${d.openCopies}; ` +
+          `  private documents with a copy in the open database: ${d.openCopies}, ` +
+          `open rows of private sessions without a file: ${d.openRowsWithoutFile}; ` +
           `files read in ${(d.readMs / 1000).toFixed(1)}s, compared in ${(d.compareMs / 1000).toFixed(1)}s`);
       } else console.log("  full load: every file written, nothing compared");
       // Always printed: above 0 the caller must come back (tools/clawmem-pg-reindex reads it).
       console.log(`  ${s.leftForNextRun} left for the next run (not readable, or changed while this one ran)`);
+      if (s.openCopiesLeft !== null)
+        console.log(`  ${s.openCopiesLeft} copies of private sessions left in the open database`);
+      if (s.keptPrivateSessions > 0)
+        console.log(`  ${s.keptPrivateSessions} session(s) kept private because the private database holds them, not because of their files`);
       console.log("  per-partition:");
       for (const [k, v] of Object.entries(s.perMonth).sort())
         console.log(`    ${k.padEnd(32)} ${String(v).padStart(7)}`);

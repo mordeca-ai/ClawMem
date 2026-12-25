@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "bun:test";
 import pg from "pg";
 import { assertNotProductionDatabase, PG_TEST_SETUP_TIMEOUT_MS, PG_TEST_TEARDOWN_TIMEOUT_MS } from "./pg-test-schema.ts";
-import { chmodSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "fs";
+import { chmodSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomBytes } from "crypto";
@@ -158,6 +158,28 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     mkdirSync(root, { recursive: true });
   }
 
+  function workingEmbedder(): void {
+    setDefaultLlamaCpp({
+      embedBatch: async (texts: string[]) => {
+        embedded.push(...texts);
+        return texts.map(() => ({ embedding: new Array(DIM).fill(0.1), model: "embeddinggemma", endpoint: "stand-in" }));
+      },
+    } as never);
+  }
+  async function withDeadEmbedder(run: () => Promise<void>): Promise<void> {
+    setDefaultLlamaCpp({ embedBatch: async () => { throw new Error("embedder gone"); } } as never);
+    try { await run(); } finally { workingEmbedder(); }
+  }
+  /** Put a private document into the open database, as an earlier, wrong run would have. */
+  async function leaveOpenCopy(path: string): Promise<string> {
+    const [p] = await rows<{ hash: string; doc: string }>("priv",
+      "SELECT hash, doc FROM origin_documents JOIN content USING (hash) WHERE path = $1", [path]);
+    await db.open.query("INSERT INTO content (hash, doc) VALUES ($1, $2)", [p!.hash, p!.doc]);
+    await db.open.query(
+      "INSERT INTO origin_documents (collection, path, title, hash) VALUES ('monchujo', $1, 't', $2)", [path, p!.hash]);
+    return p!.hash;
+  }
+
   /** Two open sessions and a private one, loaded with their vectors. */
   async function base(): Promise<void> {
     for (let i = 0; i < 3; i++) {
@@ -201,12 +223,7 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     setEnv("CLAWMEM_PG_URL", dbUrl(OPEN_DB));
     setEnv("CLAWMEM_PG_NSFW_URL", dbUrl(PRIVATE_DB));
     resetVaultCache();
-    setDefaultLlamaCpp({
-      embedBatch: async (texts: string[]) => {
-        embedded.push(...texts);
-        return texts.map(() => ({ embedding: new Array(DIM).fill(0.1), model: "embeddinggemma", endpoint: "stand-in" }));
-      },
-    } as never);
+    workingEmbedder();
   }, PG_TEST_SETUP_TIMEOUT_MS);
 
   beforeEach(wipe, 60_000);
@@ -379,6 +396,145 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     // Readable again, the next run has it all.
     expect(await load()).toMatchObject({ recordsWritten: 1, leftForNextRun: 0 });
     expect(await count("open", "origin_documents WHERE path LIKE '%priv-p%'")).toBe(0);
+  }, T);
+
+  it("a session stays private when the chunk that made it so is deleted, emptied or gets another session", async () => {
+    const chunkFile = "2026/09/priv-p__c01.md";
+    const gone: Record<string, () => void> = {
+      deleted: () => rmSync(join(root, chunkFile)),
+      emptied: () => writeFileSync(join(root, chunkFile), ""),
+      "another session": () => { put(chunkFile, chunk("other", 1, PRIVATE_LINE)); },
+    };
+    for (const [how, act] of Object.entries(gone)) for (const full of [false, true]) {
+      await wipe();
+      await base();
+      act();
+      put("2026/09/priv-p__c03.md", chunk("priv-p", 3, "assistant: a new, harmless chunk"));
+      const s = await load({ full });
+      const at = { how, full };
+      expect({ ...at, open: await count("open", "origin_documents WHERE path LIKE '%priv-p%'") }).toEqual({ ...at, open: 0 });
+      expect({ ...at, priv: await count("priv", "origin_documents WHERE path LIKE '%priv-p__c03%'") }).toEqual({ ...at, priv: 1 });
+      expect({ ...at, kept: s.keptPrivateSessions > 0, left: s.openCopiesLeft }).toEqual({ ...at, kept: true, left: 0 });
+      // It settles: nothing is written again and again because the reason is another one now.
+      const again = await load();
+      // But an emptied file has no date, so it is a second row for its path, and those are always written.
+      const severalRows = how === "emptied" ? 1 : 0;
+      expect({ ...at, written: again.delta!.written, columns: again.delta!.changedColumns })
+        .toEqual({ ...at, written: only({ severalRows }), columns: {} });
+    }
+  }, 120_000);
+
+  it("what is known as private is known by its path and by its session, each alone", async () => {
+    await base();
+    // The path alone: a harmless private chunk now names a session nobody knows.
+    put("2026/09/priv-p__c00.md", chunk("never-seen", 0, "assistant: step p0"));
+    // The session alone: a new file, and none of the old ones is left.
+    put("2026/09/priv-q__c00.md", chunk("priv-q", 0, PRIVATE_LINE));
+    await load();
+    rmSync(join(root, "2026/09/priv-q__c00.md"));
+    put("2026/12/later.md", chunk("priv-q", 1, "assistant: harmless"));
+    expect(await load()).toMatchObject({ recordsWritten: 1, openCopiesLeft: 0 });
+    expect(await count("open", "origin_documents WHERE path LIKE '%priv-%' OR path LIKE '%later%'")).toBe(0);
+    expect(await count("priv", "origin_documents WHERE path = '2026/12/later.md'")).toBe(1);
+  }, T);
+
+  it("an open row whose file was renamed goes with its session; where the file was deleted it stays and is counted", async () => {
+    await base();
+    const text = (rel: string) => hashContent(readFileSync(join(root, rel), "utf-8"));
+    const renamed = text("2026/09/open-a__c00.md"), deleted = text("2026/09/open-a__c01.md");
+    mkdirSync(join(root, "2026/10"), { recursive: true });
+    renameSync(join(root, "2026/09/open-a__c00.md"), join(root, "2026/10/open-a__c00.md"));
+    rmSync(join(root, "2026/09/open-a__c01.md"));
+    put("2026/09/open-a__c03.md", chunk("open-a", 3, PRIVATE_LINE));
+    expect((await load({ dryRun: true })).delta!.openRowsWithoutFile).toBe(2);
+    for (let run = 0; run < 2; run++) {
+      const s = await load();
+      expect(await rows("open", "SELECT path FROM origin_documents WHERE path LIKE '%open-a%'")).toEqual([{ path: "2026/09/open-a__c01.md" }]);
+      expect(await count("open", "content WHERE hash = $1", [renamed])).toBe(0);
+      expect(await count("open", "content WHERE hash = $1", [deleted])).toBe(1);
+      expect(s.openCopiesLeft).toBe(1);
+    }
+    // An open session's row without a file is none of this, and stays as it always did.
+    rmSync(join(root, "2026/09/open-b__c00.md"));
+    expect(await load()).toMatchObject({ openCopiesLeft: 1, delta: { openRowsWithoutFile: 1 } });
+    expect(await count("open", "origin_documents WHERE path LIKE '%open-b__c00%'")).toBe(1);
+  }, T);
+
+  it("an open copy is found and removed when every file is private", async () => {
+    for (let i = 0; i < 3; i++) put(`2026/09/priv-p__c0${i}.md`, chunk("priv-p", i, PRIVATE_LINE));
+    await load();
+    const hash = await leaveOpenCopy("2026/09/priv-p__c02.md");
+    expect(await load()).toMatchObject({ recordsWritten: 0, openCopiesLeft: 0, delta: { unchanged: 3, openCopies: 1 } });
+    expect(await count("open", "content WHERE hash = $1", [hash])).toBe(0);
+  }, T);
+
+  it("open copies go although the embedder fails: those found first, and those of this run", async () => {
+    await base();
+    const old = await leaveOpenCopy("2026/09/priv-p__c02.md");
+    put("2026/09/open-a__c03.md", chunk("open-a", 3, PRIVATE_LINE));
+    await withDeadEmbedder(async () => {
+      // Two to a batch: it fails while files are still waiting to be written.
+      await expect(load({ embedBatchSize: 2 })).rejects.toThrow("embedder gone");
+    });
+    expect(await count("open", "content WHERE hash = $1", [old])).toBe(0);
+    const moved = await rows<{ path: string }>("priv", "SELECT path FROM origin_documents WHERE path LIKE '%open-a%'");
+    expect(moved.length).toBeGreaterThan(0);
+    expect(moved.length).toBeLessThan(4);
+    expect(await count("open", "origin_documents WHERE path = ANY($1::text[])", [moved.map(m => m.path)])).toBe(0);
+    expect(await load()).toMatchObject({ openCopiesLeft: 0 });
+    expect(await count("open", "origin_documents WHERE path LIKE '%open-a%'")).toBe(0);
+  }, T);
+
+  it("open copies found by the comparison go before anything is written, so a failing write does not keep them", async () => {
+    await base();
+    const old = await leaveOpenCopy("2026/09/priv-p__c02.md");
+    put("2026/09/open-n__c00.md", chunk("open-n", 0, "assistant: n"));
+    await db.open.query("CREATE FUNCTION refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'no write today'; END $$ LANGUAGE plpgsql");
+    await db.open.query("CREATE TRIGGER refuse BEFORE INSERT ON origin_documents FOR EACH ROW EXECUTE FUNCTION refuse()");
+    try {
+      await expect(load()).rejects.toThrow("no write today");
+    } finally {
+      await db.open.query("DROP FUNCTION refuse() CASCADE");
+    }
+    expect(await count("open", "content WHERE hash = $1", [old])).toBe(0);
+  }, T);
+
+  it("a copy that --limit leaves open is counted, not passed over", async () => {
+    await base();
+    put("2026/09/open-a__c03.md", chunk("open-a", 3, PRIVATE_LINE));
+    expect((await load({ limit: 1 })).openCopiesLeft).toBe(2);
+    expect((await load()).openCopiesLeft).toBe(0);
+  }, T);
+
+  it("a stored text that is not the one of its checksum, or a missing search entry, is written again", async () => {
+    await base();
+    const path = "2026/09/open-b__c00.md";
+    const good = readFileSync(join(root, path), "utf-8");
+    const state = async () => (await rows("open",
+      "SELECT c.doc, o.fts IS NOT NULL AS fts FROM origin_documents o JOIN content c USING (hash) WHERE o.path = $1", [path]))[0];
+    for (const harm of [
+      ["UPDATE content SET doc = 'WRONG' WHERE hash = $1", hashContent(good)],
+      ["UPDATE origin_documents SET fts = NULL WHERE path = $1", path],
+    ] as const) {
+      await db.open.query(harm[0], [harm[1]]);
+      expect((await load()).delta).toMatchObject({ unchanged: 8, written: only({ textMissing: 1 }) });
+      expect(await state()).toEqual({ doc: good, fts: true });
+    }
+  }, T);
+
+  it("the comparison refuses when both names lead to one database", async () => {
+    await base();
+    for (const [open, priv] of [[PRIVATE_DB, PRIVATE_DB], [OPEN_DB, OPEN_DB]] as const) {
+      setEnv("CLAWMEM_PG_URL", dbUrl(open));
+      setEnv("CLAWMEM_PG_NSFW_URL", dbUrl(priv));
+      try {
+        await expect(load({ dryRun: true })).rejects.toThrow();
+      } finally {
+        setEnv("CLAWMEM_PG_URL", dbUrl(OPEN_DB));
+        setEnv("CLAWMEM_PG_NSFW_URL", dbUrl(PRIVATE_DB));
+      }
+    }
+    expect((await load({ dryRun: true })).delta!.unchanged).toBe(9);
   }, T);
 
   it("without private sessions an unreadable file is left alone and counted, the others are written", async () => {
@@ -624,6 +780,9 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     expect(real.out).toContain("9 unchanged; written: 1 new,");
     // The form tools/clawmem-pg-reindex reads (_ORIGIN_LEFT_RE), in every kind of run.
     for (const out of [dry.out, real.out]) expect(out).toMatch(/^  0 left for the next run \(/m);
+    // Said by a run that wrote; a dry run cannot know it (_ORIGIN_OPEN_RE there).
+    expect(real.out).toMatch(/^  0 copies of private sessions left in the open database$/m);
+    expect(dry.out).not.toContain("left in the open database");
     const full = run("--full");
     expect(full.out.match(summary)?.slice(1, 4)).toEqual(["monchujo", "10", "10"]);
     expect(full.out).toMatch(/^  0 left for the next run \(/m);
