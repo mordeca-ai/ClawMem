@@ -311,13 +311,35 @@ async function main() {
         embedBatchSize: argv.includes("--batch-size")
           ? Number(flagValue(argv, "--batch-size")) : undefined,
         vault,
+        full: argv.includes("--full"),
+        dryRun: argv.includes("--dry-run"),
         onProgress: m => console.log(m),
       });
-      console.log(
+      // A dry run opens its first line with other words, so that a caller which
+      // looks for the summary of a load never takes it for one.
+      if (s.delta?.dryRun) console.log(
+        `DRY RUN ${s.collection}: ${s.filesSeen} files seen, nothing written, ` +
+        `${(s.wallClockMs / 1000).toFixed(1)}s`);
+      else console.log(
         `${s.collection}: ${s.recordsWritten} records written of ${s.filesSeen} seen, ` +
         `${s.hashesAlreadyEmbedded} hashes already embedded (not re-embedded), ` +
         `${s.fragmentsEmbedded} fragments embedded, ${s.embedFailures} embed failures, ` +
         `${(s.wallClockMs / 1000).toFixed(1)}s`);
+      // Counts only (master-harness-vn4rz.163): what the comparison found.
+      if (s.delta) {
+        const d = s.delta, w = d.written;
+        console.log(
+          `  ${d.unchanged} unchanged; ${d.dryRun ? "would write" : "written"}: ${w.new} new, ` +
+          `${w.textChanged} text changed, ${w.valuesChanged} values changed, ` +
+          `${w.movedToPrivate} moved to private, ${w.severalRows} with several rows for one path, ` +
+          `${w.vectorsMissing} vectors missing, ${w.textMissing} text missing, ` +
+          `${w.unreadable} not readable at first; ${d.leftOut} left out (--month, --limit or not readable)`);
+        const cols = Object.entries(d.changedColumns).sort();
+        if (cols.length) console.log(`  columns that differ: ${cols.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+        console.log(
+          `  private documents with a copy in the open database: ${d.openCopies}; ` +
+          `files read in ${(d.readMs / 1000).toFixed(1)}s, compared in ${(d.compareMs / 1000).toFixed(1)}s`);
+      } else console.log("  full load: every file written, nothing compared");
       console.log("  per-partition:");
       for (const [k, v] of Object.entries(s.perMonth).sort())
         console.log(`    ${k.padEnd(32)} ${String(v).padStart(7)}`);
@@ -327,7 +349,7 @@ async function main() {
       console.log(
         `  DEFAULT partition (origin_documents_unassigned): ${s.unassigned} record(s) ` +
         `with no resolvable authored_at`);
-      for (const p of s.unassignedPaths) console.log(`    ${p}`);
+      if (!s.delta?.dryRun) for (const p of s.unassignedPaths) console.log(`    ${p}`);
       const backlog = Object.entries(s.recordTypeBacklog);
       console.log(
         `  record_type outside the closed origin vocabulary: ` +
@@ -386,7 +408,19 @@ async function main() {
         "[--collection a,b] [--limit N] [--no-embed] [--reembed] [--no-sweep] [--month YYYY-MM] " +
         "[--before DATE] [--apply] [--query TEXT] [--timeout-ms N] [--no-gc] [origin-classify: --json] " +
         `[gc: --dry-run --batch-size N (${CONTENT_GC_DEFAULTS.batchSize}) ` +
-        `--max-batches N (${CONTENT_GC_DEFAULTS.maxBatches}) --grace-seconds N (${CONTENT_GC_DEFAULTS.graceSeconds})]`,
+        `--max-batches N (${CONTENT_GC_DEFAULTS.maxBatches}) --grace-seconds N (${CONTENT_GC_DEFAULTS.graceSeconds})] ` +
+        "[origin-load: --full --dry-run]\n" +
+        "\n" +
+        "origin-load reads every file and writes only those that are not in the database as they\n" +
+        "would be written.\n" +
+        "  --full           write every file, compare nothing\n" +
+        "  --dry-run        compare and count only; writes nothing, embeds nothing (not with --full)\n" +
+        "  --month YYYY-MM  with --full: load this month only. Otherwise: every file is compared,\n" +
+        "                   and of those to be written only the ones of this month are\n" +
+        "  --limit N        with --full: load the first N files. Otherwise: write at most N of\n" +
+        "                   those that have to be written; unchanged files do not count\n" +
+        "  Copies of private documents in the open database are removed in every case but --dry-run,\n" +
+        "  whatever --month and --limit say, once the private copy is complete.",
       );
       process.exit(2);
   }
