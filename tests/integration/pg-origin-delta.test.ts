@@ -392,6 +392,7 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
           writeFileSync(file, "\n");
         }
         await expect(load(opts)).rejects.toThrow("1 of 10 files of monchujo cannot be read or are empty. Nothing was written");
+        await expect(load(opts)).rejects.toThrow(/ingest its session again: 2026\/09\/priv-p__c01\.md$/);
         expect(await physical()).toEqual(before);
       }
     } finally {
@@ -716,6 +717,78 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     await load({ full: true });
     expect(embedded.length).toBe(1);
     expect((await seqs()).length).toBe(begun.length + 1);
+  }, T);
+
+  it("one text the endpoint refuses does not keep the others of its batch out, and a dead endpoint is not asked for each", async () => {
+    for (const s of ["a", "b", "bad", "c", "d"]) put(`2026/09/s-${s}__c00.md`, chunk(`s-${s}`, 0, `assistant: ${s === "bad" ? "POISON" : s}`));
+    let calls = 0;
+    const refusing = (refuses: (t: string) => boolean) => setDefaultLlamaCpp({
+      embedBatch: async (texts: string[]) => {
+        calls++;
+        const bad = texts.some(refuses);
+        return texts.map(() => bad ? null : { embedding: new Array(DIM).fill(0.1), model: "embeddinggemma", endpoint: "stand-in" });
+      },
+    } as never);
+    try {
+      refusing(() => true);
+      expect(await load()).toMatchObject({ embedFailures: 5, fragmentsEmbedded: 0 });
+      expect(calls).toBe(1 + 3);
+      for (let run = 0; run < 2; run++) {
+        refusing(t => t.includes("POISON"));
+        expect(await load()).toMatchObject({ embedFailures: 1, fragmentsEmbedded: run === 0 ? 4 : 0 });
+      }
+    } finally { workingEmbedder(); }
+    expect((await rows("open", "SELECT DISTINCT hash FROM content_vectors")).length).toBe(4);
+    expect(await load()).toMatchObject({ embedFailures: 0, fragmentsEmbedded: 1 });
+  }, T);
+
+  it("the lock needs no place in the pool, and a load that loses it stops before its next write", async () => {
+    // The pool is made anew for each load(), so it reads this.
+    process.env.CLAWMEM_PG_POOL_MAX = "1";
+    try { await base(); } finally { delete process.env.CLAWMEM_PG_POOL_MAX; }
+    for (let i = 0; i < 3; i++) put(`2026/09/open-n__c0${i}.md`, chunk("open-n", i, `assistant: n${i}`));
+    let killed = false;
+    const run = load({
+      readRaw: abs => {
+        if (!killed) {
+          killed = true;
+          // Another process ends the connection; this one learns of it while it writes the first file.
+          Bun.spawnSync([process.execPath, "-e", `
+            const pg = require("pg"); const c = new pg.Client({ connectionString: process.env.U }); await c.connect();
+            await c.query("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"); await c.end();`],
+            { env: { ...process.env, U: dbUrl(OPEN_DB) }, cwd: join(import.meta.dir, "../..") });
+        }
+        return readFileSync(abs, "utf-8");
+      },
+    });
+    await expect(run).rejects.toThrow("the connection that holds the lock is gone");
+    expect(await count("open", "origin_documents WHERE path LIKE '%open-n%'")).toBeLessThan(3);
+    expect(await load()).toMatchObject({ openCopiesLeft: 0 });
+    expect(await count("open", "origin_documents WHERE path LIKE '%open-n%'")).toBe(3);
+  }, T);
+
+  it("a text that somebody else begins to use while it is being removed keeps its vectors too", async () => {
+    await base();
+    const hash = await leaveOpenCopy("2026/09/priv-p__c02.md");
+    const vector = `[${new Array(DIM).fill(0.1).join(",")}]`;
+    await db.open.query("INSERT INTO content_vectors (hash, seq, pos, model, embedding) VALUES ($1, 0, 0, 'embeddinggemma', $2::vector)", [hash, vector]);
+    const writer = new pg.Client({ connectionString: dbUrl(OPEN_DB) });
+    await writer.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query("INSERT INTO documents (collection, path, title, hash) VALUES ('notes', 'n.md', 't', $1)", [hash]);
+      const run = load();
+      for (let i = 0; i < 200; i++) { // until the removal waits for the writer
+        if (await count("open", "pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'") > 0) break;
+        await Bun.sleep(50);
+      }
+      await writer.query("COMMIT");
+      await run;
+    } finally {
+      await writer.end();
+    }
+    expect(await count("open", "content WHERE hash = $1", [hash])).toBe(1);
+    expect(await count("open", "content_vectors WHERE hash = $1", [hash])).toBe(1);
   }, T);
 
   it("a second load of the collection refuses while one runs; a dry run and another collection do not", async () => {

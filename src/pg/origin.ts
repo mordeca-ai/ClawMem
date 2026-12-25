@@ -43,7 +43,8 @@ import type { FrontmatterMap } from "../frontmatter-map.ts";
 import { getDefaultLlamaCpp, formatDocForEmbedding } from "../llm.ts";
 import { splitDocument, type Fragment } from "../splitter.ts";
 import { canonicalDocId } from "../store.ts";
-import type pg from "pg";
+import pg from "pg";
+import { resolvePgConfig } from "./config.ts";
 import {
   describePoolClient, withClient, withTransaction, type PoolClientIdentity,
 } from "./client.ts";
@@ -1029,6 +1030,29 @@ function originFragments(body: string, title: string): Fragment[] {
   return splitDocument(body, { title });
 }
 
+/** This many refusals before the first success, and the endpoint is taken to be down. */
+const REFUSALS_UNTIL_DOWN = 3;
+
+/**
+ * An endpoint that rejects ONE text of a batch rejects them all, and the next run
+ * would build the same batch: one bad text would keep up to 49 good ones out for
+ * ever. So a batch that failed as a whole is asked again text by text.
+ */
+export async function embedOneByOneIfRefused<T>(
+  embed: (texts: string[]) => Promise<(T | null)[]>, texts: string[],
+): Promise<(T | null)[]> {
+  const all = await embed(texts);
+  if (texts.length < 2 || all.some(r => r != null)) return all;
+  const out: (T | null)[] = texts.map(() => null);
+  let refused = 0;
+  for (let i = 0; i < texts.length && refused < REFUSALS_UNTIL_DOWN; i++) {
+    out[i] = (await embed([texts[i]!]))[0] ?? null;
+    if (out.some(r => r != null)) refused = 0;
+    else refused++;
+  }
+  return out;
+}
+
 /** Which parts have no vector. A document with one missing part is not embedded, only begun. */
 export function missingFragments(expected: number, storedSeqs: number[]): number[] {
   const there = new Set(storedSeqs);
@@ -1300,10 +1324,14 @@ async function removeUnusedTexts(
   );
   const orphans = locked.rows.map(r => r.hash);
   if (orphans.length === 0) return { contentRows: 0, vectorRows: 0 };
-  const vec = await c.query(`DELETE FROM content_vectors WHERE hash = ANY($1::text[])`, [orphans]);
-  const con = await c.query(
-    `DELETE FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE}`, [orphans]);
-  return { contentRows: con.rowCount ?? 0, vectorRows: vec.rowCount ?? 0 };
+  // The vectors go with their text, by the foreign key, and never alone: a row that another
+  // writer committed while this waited for the lock keeps the text, and then its vectors too.
+  const { rows } = await c.query<{ texts: string; vectors: string }>(
+    `WITH gone AS (
+       DELETE FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE} RETURNING c.hash)
+     SELECT (SELECT count(*) FROM gone)::text AS texts,
+            (SELECT count(*) FROM content_vectors v JOIN gone USING (hash))::text AS vectors`, [orphans]);
+  return { contentRows: Number(rows[0]!.texts), vectorRows: Number(rows[0]!.vectors) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,11 +1348,15 @@ async function removeUnusedTexts(
  * open database. Which session an unread file belongs to is not known either, so
  * the whole load stops, before it has written anything.
  */
-function requireAllRead(collection: string, files: number, read: number): void {
-  if (read === files) return;
+function requireAllRead(collection: string, all: string[], wasRead: (rel: string) => boolean): void {
+  const unread = all.filter(rel => !wasRead(rel));
+  if (unread.length === 0) return;
+  const files = all.length, read = files - unread.length;
   throw new Error(
     `origin-load: ${files - read} of ${files} files of ${collection} cannot be read or are empty. Nothing was ` +
-    "written: without them it is not certain which sessions are private");
+    "written: without them it is not certain which sessions are private. The next run tries again. " +
+    `If it stays, restore the file or ingest its session again: ${unread.slice(0, 5).join(", ")}` +
+    (unread.length > 5 ? ", ..." : ""));
 }
 
 /**
@@ -1629,25 +1661,31 @@ export async function loadOriginCollection(opts: OriginLoadOptions): Promise<Ori
   if (opts.dryRun) return loadOriginCollectionUnlocked(opts);
   // TWO LOADS AT ONCE (master-harness-vn4rz.164): one reads the files, the other moves a
   // session to the private database, then the first writes its part of it to the open one.
-  // The lock belongs to this connection, so it is gone when the process dies.
-  const vault: Vault = opts.vault ?? "sfw";
-  return withClient(vault, async c => {
-    const key = `clawmem origin-load ${opts.collection}`;
-    const { rows } = await c.query<{ free: boolean }>(
-      "SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS free", [key]);
+  // Always in the open database, whichever one was asked for, so that there is one lock. It
+  // belongs to a connection of its own: closing that gives it back, and so does a process
+  // that dies. Should the connection die, the load stops at its next write.
+  const lock = new pg.Client({ connectionString: resolvePgConfig("sfw").connectionString });
+  let lost: Error | null = null;
+  lock.on("error", e => { lost = e; });
+  await lock.connect();
+  try {
+    const { rows } = await lock.query<{ free: boolean }>(
+      "SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS free",
+      [`clawmem origin-load ${opts.collection}`]);
     if (!rows[0]!.free) {
       throw new Error(`origin-load: another load of ${opts.collection} is running; nothing was done`);
     }
-    try {
-      return await loadOriginCollectionUnlocked(opts);
-    } finally {
-      await c.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [key]);
-    }
-  });
+    return await loadOriginCollectionUnlocked(opts, () => {
+      if (lost) throw new Error(`origin-load: the connection that holds the lock is gone (${lost.message}); stopped`);
+    });
+  } finally {
+    await lock.end().catch(() => {}); // Already gone: then the lock is too.
+  }
 }
 
 async function loadOriginCollectionUnlocked(
   opts: OriginLoadOptions,
+  stillLocked: () => void = () => {},
 ): Promise<OriginLoadStats> {
   const t0 = Date.now();
   const vault: Vault = opts.vault ?? "sfw";
@@ -1682,7 +1720,7 @@ async function loadOriginCollectionUnlocked(
   let pre: OriginPrePass = { sessionOf: new Map(), hashOf: new Map(), verdicts: new Map() };
   if (classified && opts.full) {
     pre = classifyOriginFiles(opts.root, files);
-    requireAllRead(opts.collection, files.length, pre.sessionOf.size);
+    requireAllRead(opts.collection, files, rel => pre.sessionOf.has(rel));
   }
   const held: PrivateHolding = classified
     ? await readPrivateHolding(opts.collection)
@@ -1714,7 +1752,7 @@ async function loadOriginCollectionUnlocked(
       frontmatterMap: opts.frontmatterMap, classified,
       onProgress: m => log(`[${opts.collection}] ${m}`),
     });
-    if (classified) requireAllRead(opts.collection, files.length, surveyed.size);
+    if (classified) requireAllRead(opts.collection, files, rel => surveyed.has(rel));
     const readMs = Date.now() - t0;
     pre = {
       sessionOf: new Map([...surveyed].map(([rel, f]) => [rel, f.sessionKey])),
@@ -1829,7 +1867,7 @@ async function loadOriginCollectionUnlocked(
     if (!llm) { pending.length = 0; return; }
     while (pending.length >= batchSize || (force && pending.length > 0)) {
       const chunk = pending.splice(0, Math.min(batchSize, pending.length));
-      const results = await llm.embedBatch(chunk.map(p => p.text));
+      const results = await embedOneByOneIfRefused(texts => llm.embedBatch(texts), chunk.map(p => p.text));
       // Grouped by routing hint: one embed batch can hold fragments of an
       // nsfw-classified document and of an sfw one, and insertEmbeddingsBatch
       // (rightly) refuses a batch that spans two vaults. Without classification
@@ -1837,7 +1875,12 @@ async function loadOriginCollectionUnlocked(
       const groups = new Map<string, EmbeddingWrite[]>();
       for (let i = 0; i < chunk.length; i++) {
         const r = results[i]; const frag = chunk[i]!;
-        if (!r?.embedding) { stats.embedFailures++; continue; }
+        if (!r?.embedding) {
+          stats.embedFailures++;
+          // Checksum and part, no path and no text: enough to find it, on every run until it works.
+          console.error(`origin-load: part ${frag.seq} of ${frag.hash} was not embedded`);
+          continue;
+        }
         const w: EmbeddingWrite = {
           collection: opts.collection, path: frag.relPath,
           hash: frag.hash, seq: frag.seq, pos: frag.pos,
@@ -1866,6 +1909,7 @@ async function loadOriginCollectionUnlocked(
     if (opts.limit !== undefined && n >= opts.limit) break;
     const reason = delta?.reasonOf.get(rel);
     if (delta && !reason) continue;
+    stillLocked();
     let raw: string;
     try {
       raw = opts.readRaw ? opts.readRaw(join(opts.root, rel)) : readFileSync(join(opts.root, rel), "utf-8");
