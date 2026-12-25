@@ -671,6 +671,86 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     expect(await count("priv", "content_vectors WHERE hash = $1", [r!.hash])).toBe(embedded.length);
   }, T);
 
+  /** One document of several parts; every call of the embedder fails for the parts named. */
+  const LONG = "2026/09/open-l__c00.md";
+  function long(): string {
+    const part = (h: string) => `## ${h}\n\n${`${h} words of a longer part. `.repeat(40)}\n\n`;
+    return put(LONG, chunk("open-l", 0, part("One") + part("Two") + part("Three")));
+  }
+  async function failing(parts: number[], run: () => Promise<void>): Promise<void> {
+    setDefaultLlamaCpp({
+      embedBatch: async (texts: string[]) => {
+        embedded.push(...texts);
+        return texts.map((_, i) => parts.includes(i) ? null : { embedding: new Array(DIM).fill(0.1), model: "embeddinggemma", endpoint: "stand-in" });
+      },
+    } as never);
+    try { await run(); } finally { workingEmbedder(); }
+  }
+
+  it("a document with ONE missing part is not done: the next load embeds that part and no other", async () => {
+    await base();
+    const hash = long();
+    const seqs = async () => (await rows<{ seq: number; x: string }>("open",
+      "SELECT seq, xmin::text AS x FROM content_vectors WHERE hash = $1 ORDER BY seq", [hash]));
+    await failing([1], async () => {
+      const s = await load();
+      expect(s.embedFailures).toBe(1);
+    });
+    const begun = await seqs();
+    expect(begun.length).toBeGreaterThan(2);
+    expect(begun.map(b => b.seq)).not.toContain(1);
+    expect((await load({ dryRun: true })).delta!.written).toEqual(only({ vectorsMissing: 1 }));
+    // It fails again: it is said again, not passed over.
+    await failing([0], async () => {
+      expect((await load()).embedFailures).toBe(1);
+      expect(embedded.length).toBe(1);
+    });
+    const s = await load();
+    expect([embedded.length, s.fragmentsEmbedded, s.embedFailures]).toEqual([1, 1, 0]);
+    const done = await seqs();
+    expect(done.map(b => b.seq)).toEqual(Array.from({ length: begun.length + 1 }, (_, i) => i));
+    expect(done.filter(b => b.seq !== 1)).toEqual(begun);
+    expect(await load()).toMatchObject({ recordsWritten: 0, delta: { unchanged: 10 } });
+    // The full load goes by the same rule.
+    await db.open.query("DELETE FROM content_vectors WHERE hash = $1 AND seq = 2", [hash]);
+    await load({ full: true });
+    expect(embedded.length).toBe(1);
+    expect((await seqs()).length).toBe(begun.length + 1);
+  }, T);
+
+  it("a second load of the collection refuses while one runs; a dry run and another collection do not", async () => {
+    await base();
+    put("2026/09/open-n__c00.md", chunk("open-n", 0, "assistant: n"));
+    const other = async (extra: object) => {
+      const before = embedded; // load() starts its own list
+      try { return await loadOriginCollection({ collection: "monchujo", root, pattern: "**/*.md", ...extra }); } finally { embedded = before; }
+    };
+    const said: unknown[] = [];
+    let asked = false;
+    setDefaultLlamaCpp({
+      embedBatch: async (texts: string[]) => {
+        if (!asked) {
+          asked = true;
+          said.push(await other({}).then(() => "ran", e => (e as Error).message));
+          said.push(await other({ dryRun: true }).then(s => s.recordsWritten, e => (e as Error).message));
+          said.push(await other({ collection: "synthetic-plain", skipEmbed: true }).then(s => s.recordsWritten, e => (e as Error).message));
+        }
+        return texts.map(() => ({ embedding: new Array(DIM).fill(0.1), model: "embeddinggemma", endpoint: "stand-in" }));
+      },
+    } as never);
+    try { await load(); } finally { workingEmbedder(); }
+    expect(said).toEqual(["origin-load: another load of monchujo is running; nothing was done", 0, 10]);
+    // The lock is gone with the load, also with one that failed.
+    await withDeadEmbedder(async () => {
+      put("2026/09/open-o__c00.md", chunk("open-o", 0, "assistant: o"));
+      await expect(loadOriginCollection({ collection: "monchujo", root, pattern: "**/*.md" })).rejects.toThrow("embedder gone");
+    });
+    // Asked of the server: this process keeps its connection, and a connection may take its own lock twice.
+    expect(await count("open", "pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")).toBe(0);
+    expect(await loadOriginCollection({ collection: "monchujo", root, pattern: "**/*.md" })).toMatchObject({ embedFailures: 0 });
+    expect((await load()).recordsWritten).toBe(0);
+  }, T);
+
   it("a text cannot be missing by itself: the foreign key takes the row along. Should it be, it is written", async () => {
     await base();
     const path = "2026/09/open-b__c01.md";

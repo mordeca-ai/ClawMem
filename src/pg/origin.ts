@@ -41,7 +41,7 @@ import {
 } from "../indexer.ts";
 import type { FrontmatterMap } from "../frontmatter-map.ts";
 import { getDefaultLlamaCpp, formatDocForEmbedding } from "../llm.ts";
-import { splitDocument } from "../splitter.ts";
+import { splitDocument, type Fragment } from "../splitter.ts";
 import { canonicalDocId } from "../store.ts";
 import type pg from "pg";
 import {
