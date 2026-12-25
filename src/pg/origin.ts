@@ -31,6 +31,7 @@
 
 import { Glob } from "bun";
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "fs";
+import { readFile } from "fs/promises";
 import { createRequire } from "module";
 import { basename, join } from "path";
 import { isDeepStrictEqual } from "util";
@@ -1280,16 +1281,23 @@ interface PlacedFile extends SurveyedFile {
 }
 
 /**
+ * How many files the reading pass has open at once. Read one by one, a process at
+ * nice 19 goes back to the end of the processor queue after every file: measured at
+ * load 45, 8,000 files took 9 to 12 s that way and 1.2 s sixteen at a time.
+ */
+const FILES_PER_READ = 64;
+
+/**
  * The ONE reading pass: every value a file's row would get, and the session
- * signals. No transcript text is kept. That needs `keep`: a string cut out of a
+ * signals. No transcript text is kept beyond its batch. That needs `keep`: a string cut out of a
  * larger one holds the WHOLE larger one in memory, so without the copy each
  * title and session id would keep its transcript alive.
  */
-function surveyOriginFiles(
+export async function surveyOriginFiles(
   root: string,
   files: string[],
   opts: { frontmatterMap?: FrontmatterMap; classified: boolean; onProgress: (m: string) => void },
-): { surveyed: Map<string, SurveyedFile>; verdicts: Map<string, SessionVerdict> } {
+): Promise<{ surveyed: Map<string, SurveyedFile>; verdicts: Map<string, SessionVerdict> }> {
   const kept = new Map<string, string>();
   const keep = <T>(v: T): T => {
     if (typeof v !== "string") return v;
@@ -1302,11 +1310,17 @@ function surveyOriginFiles(
   };
   const sc = new SessionClassifier();
   const surveyed = new Map<string, SurveyedFile>();
-  let seen = 0;
-  for (const rel of files) {
-    if (++seen % 10_000 === 0) opts.onProgress(`${seen}/${files.length} files read`);
-    let raw: string;
-    try { raw = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
+  let texts: (string | null)[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const rel = files[i]!;
+    if (i > 0 && i % 10_000 === 0) opts.onProgress(`${i}/${files.length} files read`);
+    const at = i % FILES_PER_READ;
+    if (at === 0) {
+      texts = await Promise.all(files.slice(i, i + FILES_PER_READ).map(
+        f => readFile(join(root, f)).then(b => b.toString("utf-8"), () => null)));
+    }
+    const raw = texts[at];
+    if (raw == null) continue;
     const { record } = deriveOriginRecord(raw, rel, opts);
     for (const k of Object.keys(record) as (keyof OriginRecord)[]) {
       (record as unknown as Record<string, unknown>)[k] = keep(record[k]);
@@ -1491,7 +1505,7 @@ export async function loadOriginCollection(
   // ONLY WHAT IS NEW (master-harness-vn4rz.163). `delta` null = a full load.
   let delta: OriginDelta | null = null;
   if (!opts.full) {
-    const { surveyed, verdicts } = surveyOriginFiles(opts.root, files, {
+    const { surveyed, verdicts } = await surveyOriginFiles(opts.root, files, {
       frontmatterMap: opts.frontmatterMap, classified,
       onProgress: m => log(`[${opts.collection}] ${m}`),
     });

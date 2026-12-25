@@ -233,6 +233,11 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     await base();
     // A record without a date and one of a foreign type: both are monitored numbers.
     put("2026/09/odd__c00.md", "---\nsession_id: odd\ncontent_type: something-else\n---\n\n# odd\n\nassistant: x\n");
+    // A byte order mark and bytes that are not UTF-8: both readers have to make the same text of them.
+    writeFileSync(join(root, "2026/09/bytes__c00.md"),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("# bytes\n\nassistant: "), Buffer.from([0xff, 0xc3, 0x28, 0x0a])]));
+    // More files than the reading pass has open at once: none may get its neighbour's text.
+    for (let i = 0; i < 70; i++) put(`2026/08/many__c${i}.md`, chunk("many", i, `assistant: many ${i}`));
     await load();
     const before = await physical();
     const later = new Date(Date.now() + 3_600_000);
@@ -240,13 +245,16 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
 
     const s = await load();
     expect(s.recordsWritten).toBe(0);
-    expect(s.filesSeen).toBe(10);
-    expect(s.delta).toMatchObject({ unchanged: 10, written: REASONS_ZERO, leftOut: 0, openCopies: 0, changedColumns: {} });
+    expect(s.filesSeen).toBe(81);
+    expect(s.delta).toMatchObject({ unchanged: 81, written: REASONS_ZERO, leftOut: 0, openCopies: 0, changedColumns: {} });
     expect(embedded).toEqual([]);
     expect(await physical()).toEqual(before);
+    for (const r of await rows<{ path: string; hash: string }>("open", "SELECT path, hash FROM origin_documents")) {
+      expect(r).toEqual({ path: r.path, hash: hashContent(readFileSync(join(root, r.path), "utf-8")) });
+    }
     // What the collection is stays visible though nothing was written.
     expect(s).toMatchObject({
-      unassigned: 1, recordTypeBacklog: { "something-else": 1 }, classifiedNsfwDocs: 3, classifiedNsfwSessions: 1,
+      unassigned: 2, recordTypeBacklog: { "something-else": 1 }, classifiedNsfwDocs: 3, classifiedNsfwSessions: 1,
     });
   }, T);
 
