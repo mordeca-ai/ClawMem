@@ -593,7 +593,8 @@ export type BatchedEmbedOptions = {
   /**
    * Asked when a batch brings back nothing at all. No → the run stops and the documents it
    * had begun get their attempt back. Yes → the texts go again one by one, so that a single
-   * bad one does not fail its neighbours (master-harness-vn4rz.165).
+   * bad one does not fail its neighbours. When every one of them fails, and they come from
+   * several documents, the server is at fault and not the texts: as for No (master-harness-vn4rz.165).
    */
   endpointAnswers?: () => Promise<boolean>;
 };
@@ -604,8 +605,9 @@ export type BatchedEmbedResult = {
   failedFragments: number;
   /** Number of embedBatch() HTTP calls issued — the batching win, made assertable. */
   requestCount: number;
-  /** The endpoint went away during the run; what was not embedded is still on the worklist. */
-  endpointLost: boolean;
+  /** The run ended early: the endpoint went away, or it refuses every text. What was not embedded
+   *  is still on the worklist. */
+  endpointLost: false | "gone" | "refuses";
 };
 
 /**
@@ -635,7 +637,7 @@ export async function runBatchedEmbed(
   let totalFragments = 0;
   let failedFragments = 0;
   let requestCount = 0;
-  let endpointLost = false;
+  let endpointLost: BatchedEmbedResult["endpointLost"] = false;
 
   // Flatten fragments across ALL documents into one queue so batches span document
   // boundaries — most documents have far fewer than batchSize fragments, so batching
@@ -654,6 +656,33 @@ export async function runBatchedEmbed(
   }
 
   const perDoc = docTasks.map(() => ({ ok: 0, fail: 0, seq0Ok: false, started: false }));
+
+  // v0.11.0 semantics: mark synced ONLY when the WHOLE document succeeded (seq=0
+  // ok AND zero failed fragments) — a partial embed must not be silently
+  // permanent. Any failure → 'failed' so the worklist retries it, bounded by
+  // embed_attempts < 3 (attempts were incremented at markEmbedStart).
+  // Done as soon as a document's last fragment is back: a run that is killed then charges
+  // only the documents it was working on, not all it had finished (master-harness-vn4rz.165).
+  const settled = new Set<number>();
+  const mark = async (label: string, fn: () => void) => {
+    if (opts.markSafe) await opts.markSafe(label, fn); else fn();
+  };
+  const settle = async (docIdx: number) => {
+    const { hash, path, fragments } = docTasks[docIdx]!;
+    const stats = perDoc[docIdx]!;
+    if (settled.has(docIdx) || stats.ok + stats.fail < fragments.length) return;
+    settled.add(docIdx);
+    if (stats.seq0Ok && stats.fail === 0) {
+      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
+    } else if (!stats.seq0Ok) {
+      // seq=0 failed (or every fragment did) — mark failed so seq=0 gets retried
+      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, stats.ok === 0 && stats.fail > 0 ? "all fragments failed" : "primary fragment (seq=0) failed", opts.leaseGuard));
+    } else {
+      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, `${stats.fail} fragment(s) failed`, opts.leaseGuard));
+    }
+    embedded++;
+    console.error(`  [${embedded}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
+  };
 
   for (let qStart = 0; qStart < queue.length; qStart += batchSize) {
     // Abort cleanly before each batch if the heartbeat reported the lease was
@@ -703,21 +732,18 @@ export async function runBatchedEmbed(
       console.error(`${c.yellow}Warning: batch embed failed for fragments ${qStart + 1}-${qEnd}: ${err}${c.reset}`);
     }
     if (opts.endpointAnswers && !results?.some(r => r)) {
-      if (!(await opts.endpointAnswers())) {
-        endpointLost = true;
-        break;
+      endpointLost = (await opts.endpointAnswers()) ? false : "gone";
+      results = [];
+      for (const text of endpointLost ? [] : chunkTexts) {
+        if (opts.isLeaseLost?.()) throw new EmbedLeaseLostError();
+        requestCount++;
+        const one = (await llm.embedBatch([text]))[0] ?? null;
+        if (!one && !(await opts.endpointAnswers())) { endpointLost = "gone"; break; }
+        results.push(one);
       }
-      if (chunk.length > 1) {
-        results = [];
-        for (const text of chunkTexts) {
-          if (opts.isLeaseLost?.()) throw new EmbedLeaseLostError();
-          requestCount++;
-          const one = (await llm.embedBatch([text]))[0] ?? null;
-          if (!one && !(await opts.endpointAnswers())) { endpointLost = true; break; }
-          results.push(one);
-        }
-        if (endpointLost) break;
-      }
+      const sick = !results.some(r => r) && new Set(chunk.map(item => item.docIdx)).size >= 3;
+      if (!endpointLost && sick) endpointLost = "refuses";
+      if (endpointLost) break;
     }
     const reqMs = Date.now() - reqStart;
     const tokensUsed = llm.lastBatchTokens;
@@ -772,33 +798,14 @@ export async function runBatchedEmbed(
     }
 
     console.error(`  batch ${qStart + 1}-${qEnd}/${queue.length} frags (${writes.length} ok, ${chunk.length - writes.length} failed) ${reqMs}ms${tokensUsed ? ` ${tokensUsed} tok` : ""}`);
+    for (const docIdx of new Set(chunk.map(item => item.docIdx))) await settle(docIdx);
   }
 
-  // Track embed state per document now that every batch has been processed.
-  // v0.11.0 semantics: mark synced ONLY when the WHOLE document succeeded (seq=0
-  // ok AND zero failed fragments) — a partial embed must not be silently
-  // permanent. Any failure → 'failed' so the worklist retries it, bounded by
-  // embed_attempts < 3 (attempts were incremented at markEmbedStart).
   for (let docIdx = 0; docIdx < docTasks.length; docIdx++) {
-    const { hash, path, fragments } = docTasks[docIdx]!;
-    const stats = perDoc[docIdx]!;
-    const mark = async (label: string, fn: () => void) => {
-      if (opts.markSafe) await opts.markSafe(label, fn); else fn();
-    };
-    if (endpointLost && stats.ok + stats.fail < fragments.length) {
-      if (stats.started) await mark("returnEmbedAttempt", () => s.returnEmbedAttempt(hash, opts.leaseGuard));
-      continue;
+    await settle(docIdx); // documents without a fragment
+    if (!settled.has(docIdx) && perDoc[docIdx]!.started) {
+      await mark("returnEmbedAttempt", () => s.returnEmbedAttempt(docTasks[docIdx]!.hash, opts.leaseGuard));
     }
-    if (stats.seq0Ok && stats.fail === 0) {
-      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
-    } else if (!stats.seq0Ok) {
-      // seq=0 failed (or every fragment did) — mark failed so seq=0 gets retried
-      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, stats.ok === 0 && stats.fail > 0 ? "all fragments failed" : "primary fragment (seq=0) failed", opts.leaseGuard));
-    } else {
-      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, `${stats.fail} fragment(s) failed`, opts.leaseGuard));
-    }
-    embedded++;
-    console.error(`  [${docIdx + 1}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
   }
 
   return { embedded, totalFragments, failedFragments, requestCount, endpointLost };
@@ -1198,7 +1205,7 @@ export async function cmdEmbed(args: string[]) {
     let embedded = 0;
     let totalFragments = 0;
     let failedFragments = 0;
-    let endpointLost = false;
+    let endpointLost: BatchedEmbedResult["endpointLost"] = false;
     const batchStart = Date.now();
 
     // Any HTTP remote embed endpoint — cloud API (CLAWMEM_EMBED_API_KEY set) or a
@@ -1345,7 +1352,7 @@ export async function cmdEmbed(args: string[]) {
     console.log(`${c.green}Embedded ${embedded} documents (${totalFragments} fragments, ${failedFragments} failed) in ${totalSec}s${c.reset}`);
     sayGivenUp();
     if (endpointLost) {
-      console.error(`${c.red}Embed stopped: the embedding server no longer answers. ${docTasks.length - embedded} document(s) stay on the list, no attempt was counted for them. Run 'clawmem embed' again when it does.${c.reset}`);
+      console.error(`${c.red}Embed stopped: the embedding server ${endpointLost === "gone" ? "no longer answers" : "answers, but refuses every text"}. ${docTasks.length - embedded} document(s) stay on the list, no attempt was counted for them. Run 'clawmem embed' again when it works.${c.reset}`);
       process.exitCode = 1;
     }
 

@@ -1570,13 +1570,19 @@ export class LlamaCpp implements LLM {
   /**
    * Can the configured endpoint embed anything right now (master-harness-vn4rz.165)? Asks it
    * directly: the 60 s cooldown answers for the server without asking it, and the in-process
-   * fallback answers in its place. An answer ends the cooldown.
+   * fallback answers in its place. An answer ends the cooldown. It asks again after each of
+   * CLAWMEM_EMBED_PROBE_WAITS_MS (default 5, 10 and 20 s): a server that one bad text has
+   * brought down is usually back by then, and only then can that text be told from an outage.
    */
   async remoteEmbedAnswers(): Promise<boolean> {
     if (!this.remoteEmbedUrl) return true; // in-process only: there is no endpoint to lose
-    this.remoteEmbedDownUntil = 0;
-    const result = await this.embedRemote("clawmem endpoint probe", this.getCloudEmbedParams(false), 1);
-    return result !== null;
+    const waits = (process.env.CLAWMEM_EMBED_PROBE_WAITS_MS ?? "5000,10000,20000").split(",").map(Number).filter(ms => ms > 0);
+    for (const ms of [0, ...waits]) {
+      if (ms) await new Promise(r => setTimeout(r, ms));
+      this.remoteEmbedDownUntil = 0;
+      if (await this.embedRemote("clawmem endpoint probe", this.getCloudEmbedParams(false), 1)) return true;
+    }
+    return false;
   }
 
   /** Token usage from the last successful batch embed call (for adaptive pacing) */

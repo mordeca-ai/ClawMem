@@ -22,6 +22,7 @@ class Vault {
   dir = mkdtempSync(join(tmpdir(), "vn4rz165-"));
   db = join(this.dir, "index.sqlite");
   hashes: Record<string, string> = {};
+  batch = "2";
 
   constructor(...paths: string[]) {
     mkdirSync(join(this.dir, "docs"));
@@ -52,7 +53,7 @@ class Vault {
     const proc = Bun.spawn(["bun", CLI, ...args], {
       env: {
         ...clean, INDEX_PATH: this.db, CLAWMEM_CONFIG_DIR: this.dir, CLAWMEM_NO_LOCAL_MODELS: "true",
-        CLAWMEM_EMBED_URL: url, CLAWMEM_EMBED_BATCH_SIZE: "2",
+        CLAWMEM_EMBED_URL: url, CLAWMEM_EMBED_BATCH_SIZE: this.batch, CLAWMEM_EMBED_PROBE_WAITS_MS: "200,800",
       },
       stdout: "pipe", stderr: "pipe",
     });
@@ -195,6 +196,58 @@ describe("the server is there and one text is bad", () => {
     await s.stop();
     expect(r.err).toContain("cooldown");
     expect(v.rows()).toEqual(want);
+  });
+
+  it("a text that brings the server down for a moment is found, charged, and holds nobody up", async () => {
+    const v = new Vault(...names);
+    let downUntil = 0;
+    const s = server(texts => {
+      if (texts.some(t => t.includes(POISON))) downUntil = Date.now() + 500;
+      return Date.now() < downUntil ? new Response("restarting", { status: 503 }) : undefined;
+    });
+    const r = await v.embed(s.url);
+    await s.stop();
+    expect(v.rows()).toEqual(want);
+    expect(r.err).not.toContain("Embed stopped");
+  });
+
+  it("one passing refusal costs a text nothing, also when it is alone in its batch", async () => {
+    const v = new Vault("a.md", "b.md", "c.md");
+    let last = 0;
+    const s = server((texts, batch) => batch && texts.length === 1 && ++last === 1 ? new Response("busy", { status: 502 }) : undefined);
+    const r = await v.embed(s.url);
+    await s.stop();
+    expect(last).toBe(2);
+    expect(r.code).toBe(0);
+    expect(Object.values(v.rows())).toEqual([GOOD, GOOD, GOOD]);
+  });
+
+  it("a server that takes the probes and refuses every document is at fault, not the documents", async () => {
+    const v = new Vault("a.md", "b.md", "c.md", "d.md");
+    v.batch = "50";
+    const s = server((_, batch) => batch ? new Response("model broken", { status: 500 }) : undefined);
+    for (let i = 0; i < 3; i++) {
+      const r = await v.embed(s.url);
+      expect(r.err).toContain("answers, but refuses every text. 4 document(s) stay on the list");
+      expect(r.code).toBe(1);
+    }
+    await s.stop();
+    expect(Object.values(v.rows())).toEqual([WAITS, WAITS, WAITS, WAITS]);
+  });
+});
+
+describe("a run that is killed", () => {
+  it("has settled the documents of the batches before", async () => {
+    const v = new Vault("a.md", "b.md", "c.md", "d.md", "e.md", "f.md");
+    let batches = 0;
+    let before: Record<string, string> = {};
+    const s = server((_, batch) => {
+      if (batch && ++batches === 2) before = v.rows(); // what a kill would leave behind now
+      return undefined;
+    });
+    await v.embed(s.url);
+    await s.stop();
+    expect(Object.values(before).sort()).toEqual([WAITS, WAITS, "pending 1", "pending 1", GOOD, GOOD]);
   });
 });
 
