@@ -387,22 +387,25 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     chmodSync(file, 0o000);
     try {
       for (const opts of [{}, { dryRun: true }, { full: true }]) {
-        await expect(load(opts)).rejects.toThrow("1 of 10 files of monchujo cannot be read. Nothing was written");
+        if (opts.dryRun) { // From here on the file is empty instead: a write that broke off.
+          chmodSync(file, 0o644);
+          writeFileSync(file, "\n");
+        }
+        await expect(load(opts)).rejects.toThrow("1 of 10 files of monchujo cannot be read or are empty. Nothing was written");
         expect(await physical()).toEqual(before);
       }
     } finally {
-      chmodSync(file, 0o644);
+      put("2026/09/priv-p__c01.md", chunk("priv-p", 1, PRIVATE_LINE));
     }
     // Readable again, the next run has it all.
     expect(await load()).toMatchObject({ recordsWritten: 1, leftForNextRun: 0 });
     expect(await count("open", "origin_documents WHERE path LIKE '%priv-p%'")).toBe(0);
   }, T);
 
-  it("a session stays private when the chunk that made it so is deleted, emptied or gets another session", async () => {
+  it("a session stays private when the chunk that made it so is deleted or gets another session", async () => {
     const chunkFile = "2026/09/priv-p__c01.md";
     const gone: Record<string, () => void> = {
       deleted: () => rmSync(join(root, chunkFile)),
-      emptied: () => writeFileSync(join(root, chunkFile), ""),
       "another session": () => { put(chunkFile, chunk("other", 1, PRIVATE_LINE)); },
     };
     for (const [how, act] of Object.entries(gone)) for (const full of [false, true]) {
@@ -417,10 +420,8 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
       expect({ ...at, kept: s.keptPrivateSessions > 0, left: s.openCopiesLeft }).toEqual({ ...at, kept: true, left: 0 });
       // It settles: nothing is written again and again because the reason is another one now.
       const again = await load();
-      // But an emptied file has no date, so it is a second row for its path, and those are always written.
-      const severalRows = how === "emptied" ? 1 : 0;
       expect({ ...at, written: again.delta!.written, columns: again.delta!.changedColumns })
-        .toEqual({ ...at, written: only({ severalRows }), columns: {} });
+        .toEqual({ ...at, written: REASONS_ZERO, columns: {} });
     }
   }, 120_000);
 
@@ -458,6 +459,81 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     rmSync(join(root, "2026/09/open-b__c00.md"));
     expect(await load()).toMatchObject({ openCopiesLeft: 1, delta: { openRowsWithoutFile: 1 } });
     expect(await count("open", "origin_documents WHERE path LIKE '%open-b__c00%'")).toBe(1);
+  }, T);
+
+  /** open-a turns private; the open row of its c00 has no file any more, but c00's text is safe. */
+  async function renamedAndPrivate(): Promise<{ path: string; hash: string }> {
+    const path = "2026/09/open-a__c00.md";
+    const hash = hashContent(readFileSync(join(root, path), "utf-8"));
+    renameSync(join(root, path), join(root, "2026/09/open-a__c09.md"));
+    put("2026/09/open-a__c03.md", chunk("open-a", 3, PRIVATE_LINE));
+    return { path, hash };
+  }
+
+  it("of two open rows for one lost file only the one whose text is safe goes; an only copy is never deleted", async () => {
+    await base();
+    const { path, hash } = await renamedAndPrivate();
+    const only = "a text that lies nowhere else";
+    await db.open.query("INSERT INTO content (hash, doc) VALUES ($1, $2)", [hashContent(only), only]);
+    await db.open.query(
+      `INSERT INTO origin_documents (collection, path, title, hash, authored_at, session_id)
+       VALUES ('monchujo', $1, 't', $2, '2026-08-01T00:00:00Z', 'open-a')`, [path, hashContent(only)]);
+    for (let run = 0; run < 2; run++) {
+      const s = await load();
+      expect(await rows("open", "SELECT hash FROM origin_documents WHERE path = $1", [path])).toEqual([{ hash: hashContent(only) }]);
+      expect(await count("open", "content WHERE hash = $1", [hash])).toBe(0);
+      expect(await count("open", "content WHERE hash = $1", [hashContent(only)])).toBe(1);
+      expect(s.openCopiesLeft).toBe(1);
+    }
+  }, T);
+
+  it("a private text that is not the one of its checksum does not make the open one superfluous", async () => {
+    await base();
+    const { path, hash } = await renamedAndPrivate();
+    await load({ limit: 0 }); // compare only; nothing private is written yet
+    // The private database has the checksum, but another text; and the file is gone too.
+    rmSync(join(root, "2026/09/open-a__c09.md"));
+    await db.priv.query("INSERT INTO content (hash, doc) VALUES ($1, 'WRONG')", [hash]);
+    await db.priv.query("INSERT INTO origin_documents (collection, path, title, hash, session_id) VALUES ('monchujo', 'lost.md', 't', $1, 'open-a')", [hash]);
+    expect((await load()).openCopiesLeft).toBeGreaterThan(0);
+    expect(await count("open", "origin_documents WHERE path = $1", [path])).toBe(1);
+    expect(await count("open", "content WHERE hash = $1", [hash])).toBe(1);
+  }, T);
+
+  it("an old open row of a private session goes although its path belongs to an open session now", async () => {
+    await base();
+    // c00's path: an older row of open-a, and since then a file of another session.
+    const { path, hash } = await renamedAndPrivate();
+    put(path, chunk("open-z", 0, "assistant: z", { ts: "2026-09-02T10:00:00Z" }));
+    const s = await load();
+    expect(await rows("open", "SELECT session_id FROM origin_documents WHERE path = $1", [path])).toEqual([{ session_id: "open-z" }]);
+    expect(await count("open", "content WHERE hash = $1", [hash])).toBe(0);
+    expect(s.openCopiesLeft).toBe(0);
+    // Where its text is not safe it stays, and is counted.
+    await db.open.query("INSERT INTO content (hash, doc) VALUES ('x1', 'elsewhere nowhere')");
+    await db.open.query(
+      `INSERT INTO origin_documents (collection, path, title, hash, authored_at, session_id)
+       VALUES ('monchujo', $1, 't', 'x1', '2026-08-01T00:00:00Z', 'open-a')`, [path]);
+    expect((await load()).openCopiesLeft).toBe(1);
+    expect(await count("open", "content WHERE hash = 'x1'")).toBe(1);
+  }, T);
+
+  it("a row in the old documents table that keeps a private text open is counted", async () => {
+    await base();
+    const hash = await leaveOpenCopy("2026/09/priv-p__c02.md");
+    await db.open.query(
+      "INSERT INTO documents (collection, path, title, hash) VALUES ('monchujo', 'old.md', 't', $1)", [hash]);
+    expect((await load()).openCopiesLeft).toBe(1);
+  }, T);
+
+  it("a session id that YAML reads as a truth value names the same session in the file and in the row", async () => {
+    put("2026/09/t__c00.md", chunk("true", 0, PRIVATE_LINE));
+    await load();
+    rmSync(join(root, "2026/09/t__c00.md"));
+    put("2026/12/u__c00.md", chunk("true", 1, "assistant: harmless"));
+    await load();
+    expect(await count("open", "origin_documents")).toBe(0);
+    expect(await count("priv", "origin_documents WHERE path LIKE '%u__c00%'")).toBe(1);
   }, T);
 
   it("an open copy is found and removed when every file is private", async () => {
@@ -528,7 +604,7 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
       setEnv("CLAWMEM_PG_URL", dbUrl(open));
       setEnv("CLAWMEM_PG_NSFW_URL", dbUrl(priv));
       try {
-        await expect(load({ dryRun: true })).rejects.toThrow();
+        await expect(load({ dryRun: true })).rejects.toThrow(/database/i);
       } finally {
         setEnv("CLAWMEM_PG_URL", dbUrl(OPEN_DB));
         setEnv("CLAWMEM_PG_NSFW_URL", dbUrl(PRIVATE_DB));
