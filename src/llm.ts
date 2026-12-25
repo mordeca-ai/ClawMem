@@ -1567,6 +1567,18 @@ export class LlamaCpp implements LLM {
     return null;
   }
 
+  /**
+   * Can the configured endpoint embed anything right now (master-harness-vn4rz.165)? Asks it
+   * directly: the 60 s cooldown answers for the server without asking it, and the in-process
+   * fallback answers in its place. An answer ends the cooldown.
+   */
+  async remoteEmbedAnswers(): Promise<boolean> {
+    if (!this.remoteEmbedUrl) return true; // in-process only: there is no endpoint to lose
+    this.remoteEmbedDownUntil = 0;
+    const result = await this.embedRemote("clawmem endpoint probe", this.getCloudEmbedParams(false), 1);
+    return result !== null;
+  }
+
   /** Token usage from the last successful batch embed call (for adaptive pacing) */
   lastBatchTokens = 0;
 

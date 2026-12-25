@@ -35,6 +35,7 @@ import {
   VecDimensionMismatchError,
   VecModelMismatchError,
   EmbedLeaseLostError,
+  MAX_EMBED_ATTEMPTS,
 } from "./store.ts";
 import type { VectorDaemonHandle } from "./vector-daemon.ts";
 import {
@@ -589,6 +590,12 @@ export type BatchedEmbedOptions = {
   validateResult?: (result: { embedding: number[] | Float32Array; model?: string }) => void;
   /** v0.21 (f).4 contract: state markers must never kill the run — inject markSafeGlobal. */
   markSafe?: (label: string, fn: () => void) => Promise<void>;
+  /**
+   * Asked when a batch brings back nothing at all. No → the run stops and the documents it
+   * had begun get their attempt back. Yes → the texts go again one by one, so that a single
+   * bad one does not fail its neighbours (master-harness-vn4rz.165).
+   */
+  endpointAnswers?: () => Promise<boolean>;
 };
 
 export type BatchedEmbedResult = {
@@ -597,6 +604,8 @@ export type BatchedEmbedResult = {
   failedFragments: number;
   /** Number of embedBatch() HTTP calls issued — the batching win, made assertable. */
   requestCount: number;
+  /** The endpoint went away during the run; what was not embedded is still on the worklist. */
+  endpointLost: boolean;
 };
 
 /**
@@ -626,6 +635,7 @@ export async function runBatchedEmbed(
   let totalFragments = 0;
   let failedFragments = 0;
   let requestCount = 0;
+  let endpointLost = false;
 
   // Flatten fragments across ALL documents into one queue so batches span document
   // boundaries — most documents have far fewer than batchSize fragments, so batching
@@ -691,6 +701,23 @@ export async function runBatchedEmbed(
       results = await llm.embedBatch(chunkTexts);
     } catch (err) {
       console.error(`${c.yellow}Warning: batch embed failed for fragments ${qStart + 1}-${qEnd}: ${err}${c.reset}`);
+    }
+    if (opts.endpointAnswers && !results?.some(r => r)) {
+      if (!(await opts.endpointAnswers())) {
+        endpointLost = true;
+        break;
+      }
+      if (chunk.length > 1) {
+        results = [];
+        for (const text of chunkTexts) {
+          if (opts.isLeaseLost?.()) throw new EmbedLeaseLostError();
+          requestCount++;
+          const one = (await llm.embedBatch([text]))[0] ?? null;
+          if (!one && !(await opts.endpointAnswers())) { endpointLost = true; break; }
+          results.push(one);
+        }
+        if (endpointLost) break;
+      }
     }
     const reqMs = Date.now() - reqStart;
     const tokensUsed = llm.lastBatchTokens;
@@ -758,6 +785,10 @@ export async function runBatchedEmbed(
     const mark = async (label: string, fn: () => void) => {
       if (opts.markSafe) await opts.markSafe(label, fn); else fn();
     };
+    if (endpointLost && stats.ok + stats.fail < fragments.length) {
+      if (stats.started) await mark("returnEmbedAttempt", () => s.returnEmbedAttempt(hash, opts.leaseGuard));
+      continue;
+    }
     if (stats.seq0Ok && stats.fail === 0) {
       await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
     } else if (!stats.seq0Ok) {
@@ -770,7 +801,7 @@ export async function runBatchedEmbed(
     console.error(`  [${docIdx + 1}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
   }
 
-  return { embedded, totalFragments, failedFragments, requestCount };
+  return { embedded, totalFragments, failedFragments, requestCount, endpointLost };
 }
 
 /**
@@ -1136,11 +1167,16 @@ export async function cmdEmbed(args: string[]) {
 
     // Use fragment-based pipeline: split documents into semantic fragments and embed each
     const hashes = s.getHashesNeedingFragments();
+    const sayGivenUp = (): number => {
+      const n = s.countGivenUpEmbeds();
+      if (n > 0) console.log(`${c.yellow}${n} document(s) given up after ${MAX_EMBED_ATTEMPTS} failed attempts: no vector search finds them, and no run tries them again. Bring them back with 'clawmem embed --requeue-hashes FILE'.${c.reset}`);
+      return n;
+    };
     if (hashes.length === 0) {
       // No-work run: routes through the SAME finalization as a working run (T10-M1) —
       // it must not skip end verification, silently exit zero on an unvalidated
       // endpoint, or persist/recalibrate a baseline without a verified end.
-      console.log(`${c.green}All documents already embedded${c.reset}`);
+      if (sayGivenUp() === 0) console.log(`${c.green}All documents already embedded${c.reset}`);
       await finalizeCanary(0, false);
       return;
     }
@@ -1162,6 +1198,7 @@ export async function cmdEmbed(args: string[]) {
     let embedded = 0;
     let totalFragments = 0;
     let failedFragments = 0;
+    let endpointLost = false;
     const batchStart = Date.now();
 
     // Any HTTP remote embed endpoint — cloud API (CLAWMEM_EMBED_API_KEY set) or a
@@ -1209,10 +1246,12 @@ export async function cmdEmbed(args: string[]) {
         isLeaseLost: () => leaseLost,
         validateResult: bindAndValidate,
         markSafe: markSafeGlobal,
+        endpointAnswers: () => llm.remoteEmbedAnswers(),
       });
       embedded = result.embedded;
       totalFragments = result.totalFragments;
       failedFragments = result.failedFragments;
+      endpointLost = result.endpointLost;
     } else {
       // True local in-process fallback (no CLAWMEM_EMBED_URL configured at all):
       // sequential per-fragment embedding via node-llama-cpp — no network round
@@ -1304,6 +1343,11 @@ export async function cmdEmbed(args: string[]) {
     const totalSec = ((Date.now() - batchStart) / 1000).toFixed(1);
     console.log();
     console.log(`${c.green}Embedded ${embedded} documents (${totalFragments} fragments, ${failedFragments} failed) in ${totalSec}s${c.reset}`);
+    sayGivenUp();
+    if (endpointLost) {
+      console.error(`${c.red}Embed stopped: the embedding server no longer answers. ${docTasks.length - embedded} document(s) stay on the list, no attempt was counted for them. Run 'clawmem embed' again when it does.${c.reset}`);
+      process.exitCode = 1;
+    }
 
     // End-of-run verification — shared finalization (T9-H1 + T10-M1); see finalizeCanary.
     await finalizeCanary(failedFragments, totalFragments > 0);
@@ -1346,6 +1390,7 @@ async function cmdStatus() {
   console.log(`  Database:   ${s.dbPath}`);
   console.log(`  Documents:  ${status.totalDocuments}`);
   console.log(`  Unembedded: ${status.needsEmbedding}`);
+  console.log(`  Given up:   ${s.countGivenUpEmbeds()}`);
   console.log(`  Vectors:    ${status.hasVectorIndex ? "yes" : "no"}`);
   console.log();
 

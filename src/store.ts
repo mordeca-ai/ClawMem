@@ -1877,6 +1877,8 @@ export type Store = {
   markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard, fragmentCount?: number) => void;
   /** Targeted re-embed (master-harness-5n0ew): put these hashes' active docs back on the worklist. */
   requeueEmbeds: (hashes: string[], leaseGuard?: LeaseGuard) => number;
+  returnEmbedAttempt: (hash: string, leaseGuard?: LeaseGuard) => void;
+  countGivenUpEmbeds: () => number;
   markEmbedFailed: (hash: string, error: string, leaseGuard?: LeaseGuard) => void;
   getEmbedStats: () => { pending: number; synced: number; failed: number };
 
@@ -2167,6 +2169,17 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
         db.prepare(`UPDATE documents SET embed_state = 'synced', embed_attempts = 0, embed_error = NULL WHERE hash = ? AND active = 1`).run(hash);
       }).immediate();
     },
+    returnEmbedAttempt: (hash: string, leaseGuard?: LeaseGuard) => {
+      // The endpoint went away, the text was never judged: undo exactly the one increment of
+      // markEmbedStart and leave the document on the worklist (master-harness-vn4rz.165).
+      db.transaction(() => {
+        assertLeaseHeld(db, leaseGuard);
+        db.prepare(`UPDATE documents SET embed_state = 'pending', embed_error = NULL, embed_attempts = MAX(COALESCE(embed_attempts, 0) - 1, 0) WHERE hash = ? AND active = 1`).run(hash);
+      }).immediate();
+    },
+    countGivenUpEmbeds: () => (db.prepare(
+      `SELECT COUNT(*) AS n FROM documents WHERE active = 1 AND ${EMBED_GIVEN_UP_SQL}`
+    ).get() as { n: number }).n,
     requeueEmbeds: (hashes: string[], leaseGuard?: LeaseGuard) => {
       // Lease-fenced like every other embed-state write: 'pending' + a fresh retry budget,
       // so getHashesNeedingFragments selects the doc and the per-(hash,seq) upsert replaces
@@ -5595,6 +5608,11 @@ export function getHashesForEmbedding(db: Database): { hash: string; body: strin
   `).all() as { hash: string; body: string; path: string }[];
 }
 
+/** Failed embeds in a row after which a document is left out of every later run. */
+export const MAX_EMBED_ATTEMPTS = 3;
+/** What getHashesNeedingFragments leaves out for good: no vectors, and no further try. */
+const EMBED_GIVEN_UP_SQL = `COALESCE(embed_attempts, 0) >= ${MAX_EMBED_ATTEMPTS} AND COALESCE(embed_state, 'pending') != 'synced'`;
+
 /**
  * Get all unique content hashes that need fragment-level embeddings.
  * Returns hashes that have no content_vectors row with fragment_type set.
@@ -5618,7 +5636,7 @@ export function getHashesNeedingFragments(db: Database): { hash: string; body: s
       LEFT JOIN content_vectors v ON dd.hash = v.hash AND v.fragment_type IS NOT NULL
       LEFT JOIN content_vectors v0 ON dd.hash = v0.hash AND v0.seq = 0
       WHERE dd.active = 1
-        AND COALESCE(dd.embed_attempts, 0) < 3
+        AND COALESCE(dd.embed_attempts, 0) < ${MAX_EMBED_ATTEMPTS}
         AND ((v.hash IS NULL OR v0.hash IS NULL) OR dd.embed_state IN ('pending', 'failed'))
       GROUP BY dd.hash
     ) g

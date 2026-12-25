@@ -245,6 +245,11 @@ export function canaryGate(
     if (opts.force && !opts.forceGeometry) {
       return { action: "abort", reason: `geometry canary unavailable (${outcome.reason}) — refusing a destructive --force clear against an unvalidated endpoint (override: --force-geometry)` };
     }
+    if (!opts.forceGeometry) {
+      // master-harness-vn4rz.165: going on here counted an attempt against every document on
+      // the list, and three outages took 1501 of them out of vector search for good.
+      return { action: "abort", reason: `${outcome.reason} No document was touched and no attempt was counted; run 'clawmem embed' again when the server answers.` };
+    }
     return { action: "warn", reason: outcome.reason };
   }
   if (!outcome.pass) {
