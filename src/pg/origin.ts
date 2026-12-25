@@ -292,7 +292,7 @@ export interface OriginDeltaStats {
   changedColumns: Record<string, number>;
   /** Files of the private database that have a row or their text in the open one. */
   openCopies: number;
-  /** Open rows of a private session whose file is gone or renamed. */
+  /** Open rows of a private session that no file accounts for: gone, renamed, or another session's now. */
   openRowsWithoutFile: number;
   readMs: number;
   compareMs: number;
@@ -954,7 +954,8 @@ export function listOriginFiles(root: string, pattern: string): string[] {
 export function frontmatterSessionId(m: Record<string, unknown>): string | null {
   const v = m.session_id;
   if (typeof v === "string") return v;
-  if (typeof v === "number") return String(v);
+  // The form the text column gives back, so that a file and its row name the same session.
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
   return null;
 }
 
@@ -1154,6 +1155,7 @@ export function classifyOriginFiles(root: string, files: string[]): OriginPrePas
   for (const rel of files) {
     let raw: string;
     try { raw = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
+    if (raw.trim() === "") continue;
     sessionOf.set(rel, sc.add({ rel, raw, sessionId: frontmatterSessionId(rawFrontmatter(raw)) }));
     hashOf.set(rel, hashContent(raw));
   }
@@ -1264,24 +1266,28 @@ export async function removeSfwResidue(
       [collection, docs.map(d => d.rel)],
     );
     out.originRows = del.rowCount ?? del.rows.length;
-    const candidates = [...new Set([...del.rows.map(r => r.hash), ...docs.map(d => d.hash)])].sort();
-    const locked = await c.query<{ hash: string }>(
-      `SELECT c.hash FROM content c
-        WHERE c.hash = ANY($1::text[])
-          AND ${ORPHAN_PREDICATE}
-        ORDER BY c.hash
-        FOR UPDATE OF c`,
-      [candidates],
-    );
-    const orphans = locked.rows.map(r => r.hash);
-    if (orphans.length === 0) return out;
-    const vec = await c.query(`DELETE FROM content_vectors WHERE hash = ANY($1::text[])`, [orphans]);
-    out.vectorRows = vec.rowCount ?? 0;
-    const con = await c.query(
-      `DELETE FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE}`, [orphans]);
-    out.contentRows = con.rowCount ?? 0;
-    return out;
+    return { ...out, ...await removeUnusedTexts(c, [...del.rows.map(r => r.hash), ...docs.map(d => d.hash)]) };
   });
+}
+
+/** Steps 2 and 3 of the above: of these texts, those that no open row refers to any more. */
+async function removeUnusedTexts(
+  c: pg.PoolClient, hashes: string[],
+): Promise<Pick<SfwResidueRemoved, "contentRows" | "vectorRows">> {
+  const locked = await c.query<{ hash: string }>(
+    `SELECT c.hash FROM content c
+      WHERE c.hash = ANY($1::text[])
+        AND ${ORPHAN_PREDICATE}
+      ORDER BY c.hash
+      FOR UPDATE OF c`,
+    [[...new Set(hashes)].sort()],
+  );
+  const orphans = locked.rows.map(r => r.hash);
+  if (orphans.length === 0) return { contentRows: 0, vectorRows: 0 };
+  const vec = await c.query(`DELETE FROM content_vectors WHERE hash = ANY($1::text[])`, [orphans]);
+  const con = await c.query(
+    `DELETE FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE}`, [orphans]);
+  return { contentRows: con.rowCount ?? 0, vectorRows: vec.rowCount ?? 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,28 +1307,50 @@ export async function removeSfwResidue(
 function requireAllRead(collection: string, files: number, read: number): void {
   if (read === files) return;
   throw new Error(
-    `origin-load: ${files - read} of ${files} files of ${collection} cannot be read. Nothing was ` +
+    `origin-load: ${files - read} of ${files} files of ${collection} cannot be read or are empty. Nothing was ` +
     "written: without them it is not certain which sessions are private");
+}
+
+/**
+ * Remove single open rows of private sessions that no file accounts for: exactly
+ * the row and the text that were looked at. A path can have two rows with two
+ * texts, and only one of them may be safe in the private database.
+ */
+async function removeOpenRows(
+  collection: string, rowsToGo: { rel: string; hash: string }[],
+): Promise<SfwResidueRemoved> {
+  return withTransaction("sfw", async c => {
+    await assertVaultDatabase(c, "sfw");
+    const del = await c.query(
+      `DELETE FROM origin_documents o USING unnest($2::text[], $3::text[]) AS g(path, hash)
+        WHERE o.collection = $1 AND o.path = g.path AND o.hash = g.hash`,
+      [collection, rowsToGo.map(r => r.rel), rowsToGo.map(r => r.hash)]);
+    return { originRows: del.rowCount ?? 0, ...await removeUnusedTexts(c, rowsToGo.map(r => r.hash)) };
+  });
 }
 
 /** What the private database holds of a collection, whatever the files say today. */
 interface PrivateHolding {
   paths: Set<string>;
   sessions: Set<string>;
-  hashes: Set<string>;
+  /** Checksums whose text is there and is the right one: what may be deleted elsewhere. */
+  safeTexts: Set<string>;
 }
 
 async function readPrivateHolding(collection: string): Promise<PrivateHolding> {
   return withTransaction("nsfw", async c => {
     await c.query("SET TRANSACTION READ ONLY");
     await assertVaultDatabase(c, "nsfw");
-    const { rows } = await c.query<{ path: string; hash: string; session_id: string | null }>(
-      "SELECT path, hash, session_id::text AS session_id FROM origin_documents WHERE collection = $1",
+    const { rows } = await c.query<{ path: string; hash: string; session_id: string | null; safe: boolean }>(
+      `SELECT o.path, o.hash, o.session_id::text AS session_id,
+              encode(sha256(convert_to(t.doc, 'UTF8')), 'hex') = o.hash AS safe
+         FROM origin_documents o LEFT JOIN content t ON t.hash = o.hash
+        WHERE o.collection = $1`,
       [collection]);
     return {
       paths: new Set(rows.map(r => r.path)),
       sessions: new Set(rows.map(r => sessionKeyFor(r.path, r.session_id))),
-      hashes: new Set(rows.map(r => r.hash)),
+      safeTexts: new Set(rows.filter(r => r.safe).map(r => r.hash)),
     };
   });
 }
@@ -1364,7 +1392,12 @@ async function countOpenCopies(
     const texts = await c.query<{ n: string }>(
       `SELECT count(*)::text AS n FROM content c WHERE c.hash = ANY($1::text[]) AND ${ORPHAN_PREDICATE}`,
       [privateHashes]);
-    return rows.filter(r => isPrivateRow(r.path, r.session_id)).length + Number(texts.rows[0]!.n);
+    // The table the transcripts lay in before migration 004; a row there keeps a text in use.
+    const old = await c.query<{ n: string }>(
+      "SELECT count(*)::text AS n FROM documents WHERE collection = $1 AND hash = ANY($2::text[])",
+      [collection, privateHashes]);
+    return rows.filter(r => isPrivateRow(r.path, r.session_id)).length
+      + Number(texts.rows[0]!.n) + Number(old.rows[0]!.n);
   });
 }
 
@@ -1419,7 +1452,9 @@ export async function surveyOriginFiles(
         f => readFile(join(root, f)).then(b => b.toString("utf-8"), () => null)));
     }
     const raw = texts[at];
-    if (raw == null) continue;
+    // An empty file is what a write that broke off leaves behind. Where sessions can be
+    // private it says as little as one that cannot be read (requireAllRead).
+    if (raw == null || (opts.classified && raw.trim() === "")) continue;
     const { record } = deriveOriginRecord(raw, rel, opts);
     for (const k of Object.keys(record) as (keyof OriginRecord)[]) {
       (record as unknown as Record<string, unknown>)[k] = keep(record[k]);
@@ -1484,7 +1519,7 @@ interface OriginDelta {
   changedColumns: Record<string, number>;
   /** Files of the private database with a row or their text in the open one. */
   openCopies: Set<string>;
-  /** Open rows of private sessions whose file is gone. */
+  /** Open rows of private sessions that no file accounts for. */
   openRowsWithoutFile: { rel: string; hash: string }[];
 }
 
@@ -1520,13 +1555,13 @@ async function compareWithStored(
       askVectors: opts.askVectors, textOf: vault === "sfw" ? privateHashes : undefined,
     }, row => {
       const file = placed.get(row.path);
-      if (!file) {
-        // A row whose file is gone stays, unless its session is private and it lies open.
-        if (opts.classified && vault === "sfw" && opts.isPrivateRow(row.path, row.session_id as string | null)) {
-          openRowsWithoutFile.push({ rel: row.path, hash: row.hash as string });
-        }
-        return;
+      // A row no file accounts for stays, unless its session is private and it lies open:
+      // the file is gone, or it says another session now and has a row of its own.
+      if (opts.classified && vault === "sfw" && file?.docVault !== "nsfw"
+          && row.hash !== file?.record.hash && opts.isPrivateRow(row.path, row.session_id as string | null)) {
+        openRowsWithoutFile.push({ rel: row.path, hash: row.hash as string });
       }
+      if (!file) return; // The loader has never touched those.
       if (file.docVault !== vault) {
         if (opts.classified && vault === "sfw") openRows.add(row.path);
         return;
@@ -1613,14 +1648,14 @@ export async function loadOriginCollection(
   }
   const held: PrivateHolding = classified
     ? await readPrivateHolding(opts.collection)
-    : { paths: new Set(), sessions: new Set(), hashes: new Set() };
+    : { paths: new Set(), sessions: new Set(), safeTexts: new Set() };
   stats.keptPrivateSessions = keepPrivateSessions(pre, held);
-  // By the session of the row, and by the path: a file can have changed its session since.
+  // By the session the row names, and by its path: the file can have changed its session since.
+  const isPrivateSession = (key: string) => held.sessions.has(key) || pre.verdicts.get(key)?.vault === "nsfw";
   const isPrivateRow = (path: string, sessionId: string | null): boolean => {
-    const own = pre.sessionOf.get(path);
-    if (own !== undefined) return pre.verdicts.get(own)!.vault === "nsfw";
-    const key = sessionKeyFor(path, sessionId);
-    return held.paths.has(path) || held.sessions.has(key) || pre.verdicts.get(key)?.vault === "nsfw";
+    const ofFile = pre.sessionOf.get(path);
+    return isPrivateSession(sessionKeyFor(path, sessionId))
+      || (ofFile !== undefined ? isPrivateSession(ofFile) : held.paths.has(path));
   };
   const nsfwSessionsWritten = new Set<string>();
   const ambiguousSessionsWritten = new Set<string>();
@@ -1958,8 +1993,9 @@ export async function loadOriginCollection(
   // An open row without a file goes when its text is safe in the private database: a renamed
   // file. Where the file was deleted this row is the only copy; it stays, and is counted below.
   if (delta && delta.openRowsWithoutFile.length > 0) {
-    const safe = (await readPrivateHolding(opts.collection)).hashes;
-    residue.push(...delta.openRowsWithoutFile.filter(r => safe.has(r.hash)));
+    const safe = (await readPrivateHolding(opts.collection)).safeTexts;
+    const r = await removeOpenRows(opts.collection, delta.openRowsWithoutFile.filter(r => safe.has(r.hash)));
+    for (const k of ["originRows", "contentRows", "vectorRows"] as const) stats.sfwResidueRemoved[k] += r[k];
   }
   // Residue first: the nsfw rows are already committed, so the sfw copies can go
   // even if the final embed flush below fails.
