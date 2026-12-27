@@ -5,8 +5,9 @@
  * the marker file `remote-off` exists nothing of ours may ask it, yet every shell and every
  * `clawmem mcp` carries its address. So no caller has to remember the hold: every request to a
  * model goes through modelFetch(), which looks at the marker each time. A held address behaves
- * like a server that is down, so a search falls back to its words. Remove the marker and the next
- * request goes out again; no process needs a restart.
+ * like a server that is down, so a search falls back to its words. Remove the marker and requests go
+ * out again, at the latest after the 60 s for which a client leaves a dead server alone; no process
+ * needs a restart.
  *
  * The rules are those of master-harness tools/lib/yoshiie_hold.py: only "the folder is there and
  * holds no such file" means free. A marker that cannot be looked at holds, and so does a missing
@@ -68,9 +69,9 @@ export function holdReason(marker: string = markerPath()): string | null {
 function leadsToYoshiie(url: string): boolean {
   let at: URL;
   try { at = new URL(url); } catch { return false; } // fetch() refuses it too
-  const host = at.hostname.toLowerCase();
+  const host = at.hostname.toLowerCase().replace(/\.$/, "");
   if (HELD_ADDRESSES.has(host) || HELD_NAME.test(host)) return true;
-  if ((host === "localhost" || host === "[::1]" || /^127\./.test(host)) && HELD_LOOPBACK_PORTS.has(at.port)) return true;
+  if ((host === "localhost" || host === "[::1]" || host === "0.0.0.0" || /^127\./.test(host)) && HELD_LOOPBACK_PORTS.has(at.port)) return true;
   return (process.env.CLAWMEM_MODEL_HOLD_ALSO ?? "").split(",").some(entry => entry.trim() !== "" && entry.trim() === at.host);
 }
 

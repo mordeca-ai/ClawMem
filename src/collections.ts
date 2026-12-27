@@ -348,8 +348,10 @@ export function saveConfig(config: CollectionConfig): void {
   // master-harness-6ih60.14: a trial with an index of its own wrote its collection into the
   // settings of the live one, because only the index path was moved.
   const live = join(homedir(), ".cache", "clawmem", "index.sqlite");
-  if (process.env.INDEX_PATH && resolve(process.env.INDEX_PATH) !== live && !process.env.CLAWMEM_CONFIG_DIR) {
-    throw new Error(`INDEX_PATH names another index (${process.env.INDEX_PATH}), so the settings in ${getConfigDir()} are not changed. Set CLAWMEM_CONFIG_DIR to a folder of its own as well.`);
+  const cache = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+  const index = resolve(process.env.INDEX_PATH || join(cache, "clawmem", "index.sqlite")); // as getDefaultDbPath()
+  if (index !== live && !process.env.CLAWMEM_CONFIG_DIR) {
+    throw new Error(`This run uses another index (${index}, by INDEX_PATH or XDG_CACHE_HOME), so the settings in ${getConfigDir()} are not changed. Set CLAWMEM_CONFIG_DIR to a folder of its own as well.`);
   }
   ensureConfigDir();
   const configPath = getConfigFilePath();

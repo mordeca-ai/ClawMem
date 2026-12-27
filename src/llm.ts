@@ -739,6 +739,7 @@ export function advertisedEmbedContext(
   headers: Record<string, string> = {},
   timeoutMs?: number
 ): Promise<number | null> {
+  if (modelHeld(baseUrl)) return Promise.resolve(null); // not asked, so nothing to remember
   const key = `${baseUrl}\u0000${model}`;
   let pending = embedContextCache.get(key);
   if (!pending) {

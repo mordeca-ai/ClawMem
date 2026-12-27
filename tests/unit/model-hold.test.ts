@@ -3,6 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { holdReason, modelHeld } from "../../src/model-hold.ts";
+import { Database } from "bun:sqlite";
+import { LlamaCpp } from "../../src/llm.ts";
 import { fakeEmbedVector } from "../helpers/fake-embed-server.ts";
 
 /**
@@ -30,6 +32,8 @@ function models() {
         return Response.json({ model: "embeddinggemma", data: texts.map((t, index) => ({ index, embedding: fakeEmbedVector(t, 512) })) });
       }
       if (path === "/v1/rerank") return Response.json({ results: body.documents.map((_: string, index: number) => ({ index, relevance_score: 0.5 })) });
+      if (path === "/v1/chat/completions" && JSON.stringify(body).includes("Extract named entities"))
+        return Response.json({ choices: [{ message: { content: '[{"name":"Kubernetes","type":"tool"},{"name":"Forgejo","type":"service"}]' } }] });
       if (path === "/v1/chat/completions") return Response.json({ choices: [{ message: { content: "lex: deploy pipeline\nvec: deploy manifest" } }] });
       return Response.json({}, { status: 404 });
     },
@@ -119,6 +123,58 @@ describe("the real CLI", () => {
       expect((await v.cli(["query", "deploy pipeline"])).out).toContain("a.md");
       expect(m.count()).toBeGreaterThan(embedded);
     } finally { m.stop(); }
+  });
+});
+
+describe("a document read while the marker stands", () => {
+  it("keeps the entities it has and gets the missing ones afterwards", async () => {
+    const m = models();
+    try {
+      const v = new Vault(m.host);
+      const mentions = () => {
+        const db = new Database(join(v.dir, "index.sqlite"), { readonly: true });
+        try { return (db.query("SELECT count(*) n FROM entity_mentions").get() as { n: number }).n; } finally { db.close(); }
+      };
+      v.hold(true);
+      expect((await v.cli(["update"])).code).toBe(0);
+      expect(mentions()).toBe(0);
+      expect(m.count()).toBe(0);
+      v.hold(false);
+      await v.cli(["reindex", "--enrich"]);
+      expect(mentions()).toBe(2);
+      writeFileSync(join(v.dir, "docs/a.md"), `# Deploy\n\n${TEXT} again\n`);
+      v.hold(true);
+      await v.cli(["reindex", "--enrich"]);
+      expect(mentions()).toBe(2);
+    } finally { m.stop(); }
+  });
+});
+
+describe("each kind of request", () => {
+  // A client of its own per kind: after one refusal it leaves the server alone for 60 s by itself.
+  const kinds: Record<string, (l: LlamaCpp) => Promise<unknown>> = {
+    embed: l => l.embed(TEXT),
+    embedBatch: l => l.embedBatch([TEXT, "another text"]),
+    generate: l => l.generate("say something"),
+    judge: l => l.generateJudgeChat({ system: "s", user: "u", maxTokens: 5 } as any),
+  };
+  for (const [kind, ask] of Object.entries(kinds)) it(`${kind} is held, and goes out without the marker`, async () => {
+    const m = models(), v = new Vault(m.host), saved = { ...process.env };
+    Object.assign(process.env, { CLAWMEM_NO_LOCAL_MODELS: "true", CLAWMEM_MODEL_HOLD_ALSO: m.host, YOSHIIE_HOLD_MARKER: v.marker, CLAWMEM_EMBED_PROBE_WAITS_MS: "3600000" });
+    const client = () => new LlamaCpp({ remoteEmbedUrl: `http://${m.host}`, remoteLlmUrl: `http://${m.host}` });
+    try {
+      v.hold(true);
+      await ask(client());
+      expect(await client().remoteEmbedAnswers()).toBe(false); // at once, not after the waits
+      expect(m.count()).toBe(0);
+      v.hold(false);
+      await ask(client());
+      expect(m.count()).toBeGreaterThan(0);
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+      m.stop();
+    }
   });
 });
 
@@ -227,7 +283,7 @@ describe("the marker", () => {
     process.env.YOSHIIE_HOLD_MARKER = join(d, "remote-off");
     try {
       for (const u of ["http://192.168.2.15:11434", "http://100.83.35.52:8090/v1/rerank", "http://yoshiie:11434", "http://YOSHIIE.lan/v1",
-        "http://localhost:8091/v1/rerank", "http://127.0.0.1:8092", "http://[::1]:8093"]) expect([u, modelHeld(u) !== null]).toEqual([u, true]);
+        "http://localhost:8091/v1/rerank", "http://yoshiie.:11434", "http://localhost.:8091", "http://0.0.0.0:8092", "http://127.0.0.1:8092", "http://[::1]:8093"]) expect([u, modelHeld(u) !== null]).toEqual([u, true]);
       for (const u of ["http://127.0.0.1:11435", "http://localhost:8088", "http://192.168.2.5:8091", "http://192.168.2.150:11434",
         "https://api.openai.com", "http://yoshiies.example", "not a url"]) expect([u, modelHeld(u)]).toEqual([u, null]);
     } finally { if (before === undefined) delete process.env.YOSHIIE_HOLD_MARKER; else process.env.YOSHIIE_HOLD_MARKER = before; }
@@ -256,6 +312,7 @@ describe("a trial index", () => {
     const add = ["collection", "add", join(v.dir, "docs"), "--name", "trial"];
     const env = { ...v.env(), HOME: home } as Record<string, string>;
     delete env.CLAWMEM_CONFIG_DIR;
+    delete env.XDG_CACHE_HOME;
     const run = async (e: Record<string, string>) => {
       const p = Bun.spawn(["bun", CLI, ...add], { env: e, stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -269,6 +326,11 @@ describe("a trial index", () => {
     const own = temp();
     expect((await run({ ...env, CLAWMEM_CONFIG_DIR: own })).code).toBe(0);
     expect(existsSync(join(own, "index.yml"))).toBe(true);
+    expect(readFileSync(live, "utf-8")).toBe("collections: {}\n");
+
+    // An index moved by XDG_CACHE_HOME is a trial as well.
+    const { INDEX_PATH: _, ...moved } = { ...env, XDG_CACHE_HOME: temp() } as Record<string, string>;
+    expect((await run(moved as Record<string, string>)).code).not.toBe(0);
     expect(readFileSync(live, "utf-8")).toBe("collections: {}\n");
 
     // The live index named by its own path is no trial.
