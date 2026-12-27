@@ -4,6 +4,15 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.101 — Whole documents in Postgres, no lost tries in an outage, no model call while the host is lent
+
+- Postgres load of transcripts: only new or changed text is written, a private session never leaves parts in the open database (vn4rz.163).
+- A document counts as embedded only when every part has a vector; only missing parts are embedded again; one load per collection at a time (vn4rz.164).
+- An embedding server that cannot be reached is no attempt: an outage no longer uses up the tries of a text (vn4rz.165).
+- While the model host is lent out, ClawMem asks no model there and works with words only; it connects again by itself after the release (6ih60.14).
+
+---
+
 ## v0.36.100 — a query can leave the reranker out
 
 `clawmem query --no-rerank` and `POST /query` with `"rerank": false` answer in fusion order (word search and vectors, RRF) and never call the reranker. Use it where the reranker's GPU must stay free, or where its answer would come too late. Without the option nothing changes. `rerank` must be a boolean: anything else gets 400. An older server ignores the field and reranks, so update the server before the callers.

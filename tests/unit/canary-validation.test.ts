@@ -227,7 +227,11 @@ describe("canaryGate — fail-closed for destructive runs (T8-H1)", () => {
     expect(canaryGate(unavailable, { force: true, forceGeometry: true }).action).toBe("warn");
   });
   it("unavailable + incremental → warn (nothing destructive happens first)", () => {
-    expect(canaryGate(unavailable, { force: false, forceGeometry: false }).action).toBe("warn");
+    // master-harness-vn4rz.165: going on without a server counted an attempt against every document.
+    const gate = canaryGate(unavailable, { force: false, forceGeometry: false });
+    expect(gate.action).toBe("abort");
+    expect(gate.reason).toContain("no attempt was counted");
+    expect(canaryGate(unavailable, { force: false, forceGeometry: true }).action).toBe("warn");
   });
   it("failed battery → abort on ANY run unless --force-geometry", () => {
     expect(canaryGate(failed, { force: false, forceGeometry: false }).action).toBe("abort");

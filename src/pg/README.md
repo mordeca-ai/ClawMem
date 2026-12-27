@@ -31,6 +31,9 @@ bun src/pg/cli.ts status                                   # dim, vec models, pe
 bun src/pg/cli.ts reindex --collection memory-topics       # one collection
 bun src/pg/cli.ts reindex --collection foo --limit 1       # validate small first
 bun src/pg/cli.ts reindex --no-embed                       # schema/parity smoke, no yoshiee traffic
+bun src/pg/cli.ts origin-load --collection monchujo        # transcripts: only what is new or differs
+bun src/pg/cli.ts origin-load --collection monchujo --dry-run   # compare and count, write nothing
+bun src/pg/cli.ts origin-load --collection monchujo --full      # write every file, compare nothing
 ```
 
 Parity gate (in master-harness):

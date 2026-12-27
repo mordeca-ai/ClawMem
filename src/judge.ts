@@ -19,6 +19,7 @@
 import { randomBytes } from "node:crypto";
 import { spawn as nodeSpawn } from "node:child_process";
 import { LlamaCpp, type JudgeChatRequest, type JudgeChatResult } from "./llm.ts";
+import { modelFetch } from "./model-hold.ts";
 
 export const JUDGE_PROMPT_VERSION = "judge-v1";
 
@@ -56,7 +57,7 @@ export type JudgeResolution =
 
 /** Injectable seams for tests. */
 export type JudgeDeps = {
-  fetchImpl?: typeof fetch;
+  fetchImpl?: typeof modelFetch;
   spawnImpl?: typeof nodeSpawn;
   which?: (bin: string) => string | null;
   /** LlamaCpp factory for the openai lane (tests substitute a stub transport). */
@@ -274,7 +275,7 @@ function makeOpenAiLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
 }
 
 function makeAnthropicLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? modelFetch;
   return {
     descriptor: {
       lane: "anthropic",
