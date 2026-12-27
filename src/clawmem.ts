@@ -38,6 +38,7 @@ import {
   MAX_EMBED_ATTEMPTS,
 } from "./store.ts";
 import type { VectorDaemonHandle } from "./vector-daemon.ts";
+import { noteServing } from "./model-hold.ts";
 import {
   getDefaultLlamaCpp,
   setDefaultLlamaCpp,
@@ -2649,6 +2650,7 @@ async function cmdServe(args: string[]) {
     return result;
   };
   const server = startServer(s, port, host, queryHandler);
+  noteServing(server.port); // the household's two servers may ask yoshiie while it is lent out
   // server.port, not the flag: `--port 0` binds an ephemeral port and this line names it.
   console.log(`ClawMem HTTP server listening on http://${host}:${server.port}`);
   console.log(`Token auth: ${process.env.CLAWMEM_API_TOKEN ? "enabled" : "disabled (set CLAWMEM_API_TOKEN)"}`);

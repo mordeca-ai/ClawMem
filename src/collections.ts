@@ -6,7 +6,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
 import { homedir } from "os";
 import YAML from "yaml";
 import { validateFrontmatterMap, type FrontmatterMap } from "./frontmatter-map.ts";
@@ -345,6 +345,12 @@ export function getCollectionHalfLives(collectionName: string): HalfLifeTable | 
  * Save configuration to ~/.config/clawmem/index.yml
  */
 export function saveConfig(config: CollectionConfig): void {
+  // master-harness-6ih60.14: a trial with an index of its own wrote its collection into the
+  // settings of the live one, because only the index path was moved.
+  const live = join(homedir(), ".cache", "clawmem", "index.sqlite");
+  if (process.env.INDEX_PATH && resolve(process.env.INDEX_PATH) !== live && !process.env.CLAWMEM_CONFIG_DIR) {
+    throw new Error(`INDEX_PATH names another index (${process.env.INDEX_PATH}), so the settings in ${getConfigDir()} are not changed. Set CLAWMEM_CONFIG_DIR to a folder of its own as well.`);
+  }
   ensureConfigDir();
   const configPath = getConfigFilePath();
 

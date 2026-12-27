@@ -31,6 +31,7 @@ type LlamaToken = any;
 import { homedir } from "os";
 import { join } from "path";
 import { existsSync, mkdirSync } from "fs";
+import { modelFetch, modelHeld } from "./model-hold.ts";
 
 // =============================================================================
 // Embedding Formatting Functions
@@ -708,7 +709,7 @@ export async function fetchAdvertisedEmbedContext(
   timeoutMs: number = resolveEmbedContextProbeTimeoutMs()
 ): Promise<number | null> {
   try {
-    const resp = await fetch(`${baseUrl.replace(/\/+$/, "")}/api/show`, {
+    const resp = await modelFetch(`${baseUrl.replace(/\/+$/, "")}/api/show`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ model }),
@@ -1516,7 +1517,7 @@ export class LlamaCpp implements LLM {
       if (signal?.aborted) return null; // caller deadline already elapsed — do not start another attempt
       try {
         const body: Record<string, unknown> = { input, model: this.remoteEmbedModel, ...extraParams };
-        const resp = await fetch(`${this.remoteEmbedUrl}/v1/embeddings`, {
+        const resp = await modelFetch(`${this.remoteEmbedUrl}/v1/embeddings`, {
           method: "POST",
           headers: this.getEmbedHeaders(),
           body: JSON.stringify(body),
@@ -1576,6 +1577,7 @@ export class LlamaCpp implements LLM {
    */
   async remoteEmbedAnswers(): Promise<boolean> {
     if (!this.remoteEmbedUrl) return true; // in-process only: there is no endpoint to lose
+    if (modelHeld(this.remoteEmbedUrl)) return false; // held: waiting brings nothing (6ih60.14)
     const waits = (process.env.CLAWMEM_EMBED_PROBE_WAITS_MS ?? "5000,10000,20000").split(",").map(Number).filter(ms => ms > 0);
     for (const ms of [0, ...waits]) {
       if (ms) await new Promise(r => setTimeout(r, ms));
@@ -1594,7 +1596,7 @@ export class LlamaCpp implements LLM {
     for (let attempt = 0; attempt < retries; attempt++) {
       try {
         const body: Record<string, unknown> = { input: truncated, model: this.remoteEmbedModel, ...extraParams };
-        const resp = await fetch(`${this.remoteEmbedUrl}/v1/embeddings`, {
+        const resp = await modelFetch(`${this.remoteEmbedUrl}/v1/embeddings`, {
           method: "POST",
           headers: this.getEmbedHeaders(),
           body: JSON.stringify(body),
@@ -1734,7 +1736,7 @@ export class LlamaCpp implements LLM {
       if (this.remoteLlmReasoningEffort) {
         body.reasoning_effort = this.remoteLlmReasoningEffort;
       }
-      const resp = await fetch(buildRemoteChatCompletionsUrl(this.remoteLlmUrl!), {
+      const resp = await modelFetch(buildRemoteChatCompletionsUrl(this.remoteLlmUrl!), {
         method: "POST",
         headers: this.getLlmHeaders(),
         body: JSON.stringify(body),
@@ -1799,7 +1801,7 @@ export class LlamaCpp implements LLM {
       body.response_format = { type: "json_schema", json_schema: { name: "judge_verdicts", schema: req.schema } };
     }
     try {
-      const resp = await fetch(buildRemoteChatCompletionsUrl(this.remoteLlmUrl), {
+      const resp = await modelFetch(buildRemoteChatCompletionsUrl(this.remoteLlmUrl), {
         method: "POST",
         headers: this.getLlmHeaders(),
         body: JSON.stringify(body),

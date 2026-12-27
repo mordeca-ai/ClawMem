@@ -46,6 +46,7 @@ import {
   type NamedCollection,
 } from "./collections.ts";
 import { getVaultPath } from "./config.ts";
+import { modelFetch } from "./model-hold.ts";
 import {
   queryBeadsList,
   formatBeadsIssueAsMarkdown,
@@ -6232,7 +6233,7 @@ export async function rerank(query: string, documents: { file: string; text: str
         // Process in batches of 4 to prevent VRAM exhaustion
         for (let i = 0; i < uncachedDocs.length; i += 4) {
           const batch = uncachedDocs.slice(i, i + 4);
-          const resp = await fetch(`${rerankUrl}/v1/rerank`, {
+          const resp = await modelFetch(`${rerankUrl}/v1/rerank`, {
             method: "POST",
             headers: rerankHeaders,
             body: JSON.stringify({
