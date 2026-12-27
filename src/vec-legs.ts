@@ -234,7 +234,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       const req = queue.shift()!;
       const id = nextId++;
       slot.pending = { id, resolve: req.resolve, reject: req.reject };
-      slot.worker.postMessage({ id, household: servesHousehold(), ...req.body });
+      slot.worker.postMessage({ id, ...req.body, household: servesHousehold() });
     }
   };
 
