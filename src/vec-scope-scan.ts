@@ -161,6 +161,13 @@ export interface ScopedScanPlan {
   totalChunks: number;
 }
 
+/** What a caller lets the scoped scan take on. */
+export interface ScopedScanLimits {
+  maxChunkFraction?: number;
+  /** Fragments held in memory at once; a named scope is bounded by its enumeration instead. */
+  maxFragments?: number;
+}
+
 /**
  * Decide whether `frags` can be served by the chunk-targeted scan, without reading any vector.
  * Null when the table shape is not canonical or the scope spans more than `maxChunkFraction`
@@ -169,10 +176,10 @@ export interface ScopedScanPlan {
 export function planScopedScan(
   db: Database,
   frags: VecScopeFragment[],
-  opts: { maxChunkFraction?: number } = {},
+  opts: ScopedScanLimits = {},
 ): ScopedScanPlan | null {
   const dim = canonicalVecTableDim(db);
-  if (dim === null || dim <= 0) {
+  if (dim === null || dim <= 0 || frags.length > (opts.maxFragments ?? Infinity)) {
     stats.declined++;
     return null;
   }
@@ -274,7 +281,7 @@ function tasksFor(
 export function loadScopedVectors(
   db: Database,
   frags: VecScopeFragment[],
-  opts: { maxChunkFraction?: number } = {},
+  opts: ScopedScanLimits = {},
 ): ScopedVectors | null {
   const plan = planScopedScan(db, frags, opts);
   if (!plan) return null;

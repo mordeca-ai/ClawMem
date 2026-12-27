@@ -72,6 +72,8 @@ export interface WorkerLegPoolOpts {
   model: string;
   limit: number;
   collections?: string[];
+  /** Closed collections the caller read (4k2sd.2); every leg leaves them out. */
+  leaveOut?: string[];
   requestId?: string;
 }
 
@@ -81,13 +83,14 @@ export interface PlainLegOpts {
   model: string;
   limit: number;
   collections?: string[];
+  leaveOut?: string[];
   requestId?: string;
   legIndex?: number;
 }
 
-/** A chunk-targeted scoped leg (vn4rz.100) run in a worker: legs sharing `scopeId` share one store. */
+/** A chunk-targeted scoped leg (vn4rz.100) run in a worker: legs sharing `scopeId` share one store.
+ * The scope is `collections`, or with `leaveOut` everything that is open. */
 export interface ScopedLegOpts extends PlainLegOpts {
-  collections: string[];
   scopeId: string;
   mmapBytes: number;
 }
@@ -256,6 +259,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       query,
       limit: opts.limit,
       collections: opts.collections,
+      leaveOut: opts.leaveOut,
       requestId: opts.requestId,
       legIndex: legIndex++,
       queuedAt: opts.requestId ? Date.now() : undefined,
@@ -280,6 +284,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       query,
       limit: o.limit,
       collections: o.collections,
+      leaveOut: o.leaveOut,
       requestId: o.requestId,
       legIndex: o.legIndex,
       queuedAt: o.requestId ? Date.now() : undefined,
@@ -294,6 +299,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       query,
       limit: o.limit,
       collections: o.collections,
+      leaveOut: o.leaveOut,
       requestId: o.requestId,
       legIndex: o.legIndex,
       queuedAt: o.requestId ? Date.now() : undefined,

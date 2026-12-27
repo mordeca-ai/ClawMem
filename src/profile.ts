@@ -5,13 +5,15 @@
  * - Static: persistent facts extracted from decisions, hubs, and notes
  * - Dynamic: recent context from last sessions and progress docs
  *
- * Stored at _clawmem/profile.md, injected at session start.
+ * Stored at _clawmem/profile.md, injected at session start. Everybody reads it, so it leaves out
+ * every closed collection, whatever the process that builds it may open (4k2sd.2).
  */
 
 import type { Store } from "./store.ts";
 import { hashContent } from "./indexer.ts";
 import { smartTruncate } from "./hooks.ts";
 import { MAX_LEVENSHTEIN_LENGTH } from "./limits.ts";
+import { markedCollections, pathInCollections } from "./closed-collections.ts";
 
 // =============================================================================
 // Types
@@ -45,7 +47,7 @@ export function buildStaticProfile(store: Store): string[] {
 
   // Extract from decisions
   // §51.1 D13: static profile reflects currently-true decisions — effective order
-  const decisions = store.getDocumentsByType("decision", 20, { orderBy: "effective" });
+  const decisions = store.getDocumentsByType("decision", 20, { orderBy: "effective", forEverybody: true });
   for (const d of decisions) {
     const body = store.getDocumentBody({
       filepath: `${d.collection}/${d.path}`,
@@ -64,8 +66,12 @@ export function buildStaticProfile(store: Store): string[] {
   }
 
   // Extract from hub documents
-  const hubs = store.getDocumentsByType("hub", 10);
+  // The stored profile is a hub itself, and its bullets came back with every rebuild. Written before
+  // a collection was closed it still quotes that one, so then it is no source for the next.
+  const closed = markedCollections(store.db).length > 0;
+  const hubs = store.getDocumentsByType("hub", 10, { forEverybody: true });
   for (const h of hubs) {
+    if (closed && h.collection === PROFILE_COLLECTION && h.path === PROFILE_PATH) continue;
     const body = store.getDocumentBody({
       filepath: `${h.collection}/${h.path}`,
       displayPath: `${h.collection}/${h.path}`,
@@ -99,9 +105,10 @@ export function buildDynamicProfile(store: Store): string[] {
   const items: string[] = [];
 
   // Recent sessions
+  const marked = markedCollections(store.db);
   const sessions = store.getRecentSessions(5);
   for (const s of sessions) {
-    if (!s.handoffPath) continue;
+    if (!s.handoffPath || pathInCollections(s.handoffPath, marked)) continue;
 
     const body = store.getDocumentBody({
       filepath: s.handoffPath,
@@ -125,7 +132,7 @@ export function buildDynamicProfile(store: Store): string[] {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 7);
   // §51.1 D13: content-currency — cutoff and display on effectiveAt
-  const progress = store.getDocumentsByType("progress", 5, { orderBy: "effective" });
+  const progress = store.getDocumentsByType("progress", 5, { orderBy: "effective", forEverybody: true });
   const recent = progress.filter(p => p.effectiveAt >= cutoff.toISOString());
 
   for (const p of recent) {
