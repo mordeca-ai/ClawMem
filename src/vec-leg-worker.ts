@@ -14,6 +14,7 @@ import { resetVecScopeScanStats, vecScopeScanStats, type VecScopeScanStats } fro
 import { postWorkerLoaded } from "./worker-load-guard.ts";
 import { vecLegTestSeam } from "./vec-scan-test-seam.ts";
 import { queryTimingEnabled } from "./query-timing.ts";
+import { followServer } from "./model-hold.ts";
 
 declare var self: Worker;
 
@@ -95,6 +96,7 @@ self.onmessage = async (ev: MessageEvent) => {
     releaseScoped();
     return;
   }
+  followServer(ev.data.household); // this thread's copy of the exemption, new with every request
   const trace = typeof requestId === "string" && queryTimingEnabled();
   const timing: Record<string, number> = {};
   const started = performance.now();

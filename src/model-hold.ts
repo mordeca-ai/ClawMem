@@ -38,6 +38,16 @@ export function noteServing(port: number | undefined): void {
   householdServer = port !== undefined && HOUSEHOLD_PORTS.has(port) && process.env.SYSTEMD_EXEC_PID === String(process.pid);
 }
 
+/** May this server ask while yoshiie is lent? A worker has its own copy of this module, so whoever hands it a request says so. */
+export function servesHousehold(): boolean {
+  return householdServer;
+}
+
+/** In a worker, before each request: take over what the main thread said (master-harness-6ih60.19). */
+export function followServer(household: unknown): void {
+  householdServer = household === true && process.env.SYSTEMD_EXEC_PID === String(process.pid);
+}
+
 function markerPath(): string {
   const env = (name: string) => process.env[name]?.trim() || undefined;
   return env("YOSHIIE_HOLD_MARKER") ?? join(

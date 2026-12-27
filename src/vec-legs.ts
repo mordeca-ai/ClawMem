@@ -1,3 +1,4 @@
+import { servesHousehold } from "./model-hold.ts";
 import type { SearchResult, VecSearchDetailedResult } from "./store.ts";
 import type { VecScopeScanStats } from "./vec-scope-scan.ts";
 import { WorkerLoadGuard } from "./worker-load-guard.ts";
@@ -233,7 +234,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       const req = queue.shift()!;
       const id = nextId++;
       slot.pending = { id, resolve: req.resolve, reject: req.reject };
-      slot.worker.postMessage({ id, ...req.body });
+      slot.worker.postMessage({ id, household: servesHousehold(), ...req.body });
     }
   };
 

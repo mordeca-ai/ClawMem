@@ -22,12 +22,14 @@ afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true 
 
 /** Embeddings, chat, rerank and /api/show behind a raw listener, so that a bare connect counts. */
 function models() {
+  let embeds = 0;
   const http = Bun.serve({
     port: 0, hostname: "127.0.0.1",
     async fetch(req) {
       const path = new URL(req.url).pathname;
       const body = await req.json().catch(() => ({})) as any;
       if (path === "/v1/embeddings") {
+        embeds++;
         const texts: string[] = [body.input].flat();
         return Response.json({ model: "embeddinggemma", data: texts.map((t, index) => ({ index, embedding: fakeEmbedVector(t, 512) })) });
       }
@@ -58,7 +60,7 @@ function models() {
       close(s) { s.data?.up?.end(); },
     },
   });
-  return { host: `127.0.0.1:${front.port}`, count: () => connections, stop: () => { front.stop(true); http.stop(true); } };
+  return { host: `127.0.0.1:${front.port}`, count: () => connections, embeds: () => embeds, stop: () => { front.stop(true); http.stop(true); } };
 }
 
 // Binds a free port and reports the asked one, because 7438 itself belongs to the live service.
@@ -225,18 +227,19 @@ describe("the MCP server", () => {
 
 describe("clawmem serve", () => {
   /** Starts `serve` and asks it once. `exact` = systemd started this very process. */
-  async function asked(port: number, exact: boolean) {
+  async function asked(port: number, exact: boolean, more: Record<string, string> = {}) {
     const m = models();
     const v = new Vault(m.host);
     let p: ReturnType<typeof Bun.spawn> | undefined;
     try {
       expect((await v.cli(["update"])).code).toBe(0);
+      expect((await v.cli(["embed"])).code).toBe(0); // with vectors, so that the question is embedded
       v.hold(true);
-      const before = m.count();
+      const before = m.count(), embedsBefore = m.embeds();
       // The shell keeps its pid through exec, as bin/clawmem does under systemd.
       const start = `${exact ? "export SYSTEMD_EXEC_PID=$$; " : ""}exec "$@"`;
       p = Bun.spawn(["bash", "-c", start, "_", "bun", "--preload", join(v.dir, "port.ts"), CLI, "serve", "--port", String(port)],
-        { env: v.env({ SYSTEMD_EXEC_PID: "1" }), stdout: "pipe", stderr: "ignore" });
+        { env: v.env({ SYSTEMD_EXEC_PID: "1", ...more }), stdout: "pipe", stderr: "ignore" });
       const reader = (p.stdout as ReadableStream<Uint8Array>).getReader();
       let out = "", real: string | undefined;
       while (!real) {
@@ -247,17 +250,21 @@ describe("clawmem serve", () => {
       }
       const r = await fetch(`http://127.0.0.1:${real}/query`, { method: "POST", body: JSON.stringify({ query: "deploy pipeline" }), headers: { "content-type": "application/json" } });
       expect(await r.text()).toContain("a.md");
-      return m.count() - before;
+      return { connections: m.count() - before, embeds: m.embeds() - embedsBefore };
     } finally { p?.kill(); await p?.exited; m.stop(); }
   }
-  it("lets the household's two servers ask", async () => {
-    expect(await asked(7438, true)).toBeGreaterThan(0);
-    expect(await asked(7440, true)).toBeGreaterThan(0);
-  });
-  it("holds the recall server, and a household port that systemd did not start", async () => {
-    expect(await asked(7439, true)).toBe(0);
-    expect(await asked(7438, false)).toBe(0);
-  });
+  // 6ih60.19: a worker embeds the question, with a deadline (as the live units have one) and without. It has its own
+  // copy of model-hold.ts; before, it held the household too, and only the rerank request went out.
+  const DEADLINE = { CLAWMEM_QUERY_VEC_DEADLINE_MS: "600000", CLAWMEM_QUERY_BUDGET_MS: "0" };
+  for (const [how, more] of Object.entries({ "with default settings": {}, "with a deadline": DEADLINE })) {
+    for (const port of [7438, 7440]) it(`lets the household's server ${port} ask, also for the embedded question, ${how}`, async () => {
+      expect((await asked(port, true, more)).embeds).toBeGreaterThan(0);
+    });
+    it(`holds the recall server, and a household port that systemd did not start, ${how}`, async () => {
+      expect(await asked(7439, true, more)).toEqual({ connections: 0, embeds: 0 });
+      expect(await asked(7438, false, more)).toEqual({ connections: 0, embeds: 0 });
+    });
+  }
 });
 
 describe("the marker", () => {
