@@ -646,7 +646,21 @@ export async function enrichDocumentEntities(
     }
 
     // Step 1: Extract entities via LLM (cap is content-type-aware as of v0.8.3 §1.5)
-    const entities = await extractEntities(llm, doc.title, doc.body, doc.content_type ?? undefined);
+    let asked = false, answered = false;
+    const listening = Object.create(llm) as LLM;
+    listening.generate = async (...args) => {
+      asked = true;
+      const reply = await llm.generate(...args);
+      if (reply?.text) answered = true;
+      return reply;
+    };
+    const entities = await extractEntities(listening, doc.title, doc.body, doc.content_type ?? undefined);
+    if (asked && !answered) {
+      // No answer is not "no entities" (master-harness-6ih60.14): storing it marked the document as
+      // done for good and deleted the entities it had. Without a state the next enrichment asks again.
+      console.log(`[entity] The model did not answer for docId ${docId}; its entities stay as they are and it stays due`);
+      return 0;
+    }
 
     // Recheck input hash before writing — abort if content changed during LLM call
     const recheckHash = db.prepare(`

@@ -35,8 +35,10 @@ import {
   VecDimensionMismatchError,
   VecModelMismatchError,
   EmbedLeaseLostError,
+  MAX_EMBED_ATTEMPTS,
 } from "./store.ts";
 import type { VectorDaemonHandle } from "./vector-daemon.ts";
+import { noteServing } from "./model-hold.ts";
 import {
   getDefaultLlamaCpp,
   setDefaultLlamaCpp,
@@ -569,6 +571,10 @@ export function buildDocEmbedTask(
 }
 
 /** Minimal shape of an embed-batch-capable LLM client, for injection in tests. */
+/** Plain prose of the size of a document fragment. A server that does not embed this is at fault. */
+const KNOWN_GOOD_DOCUMENT = Array.from({ length: 25 }, (_, i) =>
+  `Section ${i + 1}. The archive keeps notes about gardens, bridges and weather, each with a date.`).join("\n");
+
 export type BatchedEmbedLLM = {
   embedBatch: (texts: string[]) => Promise<(import("./llm.ts").EmbeddingResult | null)[]>;
   lastBatchTokens: number;
@@ -589,6 +595,13 @@ export type BatchedEmbedOptions = {
   validateResult?: (result: { embedding: number[] | Float32Array; model?: string }) => void;
   /** v0.21 (f).4 contract: state markers must never kill the run — inject markSafeGlobal. */
   markSafe?: (label: string, fn: () => void) => Promise<void>;
+  /**
+   * Asked when a batch brings back nothing at all. No → the run stops and the documents it
+   * had begun get their attempt back. Yes → the texts go again one by one, so that a single
+   * bad one does not fail its neighbours. While none gets through, KNOWN_GOOD_DOCUMENT decides
+   * whether the texts are at fault or the server: then as for No (master-harness-vn4rz.165).
+   */
+  endpointAnswers?: () => Promise<boolean>;
 };
 
 export type BatchedEmbedResult = {
@@ -597,6 +610,9 @@ export type BatchedEmbedResult = {
   failedFragments: number;
   /** Number of embedBatch() HTTP calls issued — the batching win, made assertable. */
   requestCount: number;
+  /** The run ended early: the endpoint went away, or it refuses every text. What was not embedded
+   *  is still on the worklist. */
+  endpointLost: false | "gone" | "refuses";
 };
 
 /**
@@ -626,6 +642,7 @@ export async function runBatchedEmbed(
   let totalFragments = 0;
   let failedFragments = 0;
   let requestCount = 0;
+  let endpointLost: BatchedEmbedResult["endpointLost"] = false;
 
   // Flatten fragments across ALL documents into one queue so batches span document
   // boundaries — most documents have far fewer than batchSize fragments, so batching
@@ -644,6 +661,33 @@ export async function runBatchedEmbed(
   }
 
   const perDoc = docTasks.map(() => ({ ok: 0, fail: 0, seq0Ok: false, started: false }));
+
+  // v0.11.0 semantics: mark synced ONLY when the WHOLE document succeeded (seq=0
+  // ok AND zero failed fragments) — a partial embed must not be silently
+  // permanent. Any failure → 'failed' so the worklist retries it, bounded by
+  // embed_attempts < 3 (attempts were incremented at markEmbedStart).
+  // Done as soon as a document's last fragment is back: a run that is killed then charges
+  // only the documents it was working on, not all it had finished (master-harness-vn4rz.165).
+  const settled = new Set<number>();
+  const mark = async (label: string, fn: () => void) => {
+    if (opts.markSafe) await opts.markSafe(label, fn); else fn();
+  };
+  const settle = async (docIdx: number) => {
+    const { hash, path, fragments } = docTasks[docIdx]!;
+    const stats = perDoc[docIdx]!;
+    if (settled.has(docIdx) || stats.ok + stats.fail < fragments.length) return;
+    settled.add(docIdx);
+    if (stats.seq0Ok && stats.fail === 0) {
+      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
+    } else if (!stats.seq0Ok) {
+      // seq=0 failed (or every fragment did) — mark failed so seq=0 gets retried
+      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, stats.ok === 0 && stats.fail > 0 ? "all fragments failed" : "primary fragment (seq=0) failed", opts.leaseGuard));
+    } else {
+      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, `${stats.fail} fragment(s) failed`, opts.leaseGuard));
+    }
+    embedded++;
+    console.error(`  [${embedded}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
+  };
 
   for (let qStart = 0; qStart < queue.length; qStart += batchSize) {
     // Abort cleanly before each batch if the heartbeat reported the lease was
@@ -691,6 +735,22 @@ export async function runBatchedEmbed(
       results = await llm.embedBatch(chunkTexts);
     } catch (err) {
       console.error(`${c.yellow}Warning: batch embed failed for fragments ${qStart + 1}-${qEnd}: ${err}${c.reset}`);
+    }
+    if (opts.endpointAnswers && !results?.some(r => r)) {
+      endpointLost = (await opts.endpointAnswers()) ? false : "gone";
+      results = [];
+      for (const text of endpointLost ? [] : chunkTexts) {
+        if (opts.isLeaseLost?.()) throw new EmbedLeaseLostError();
+        requestCount++;
+        const one = (await llm.embedBatch([text]))[0] ?? null;
+        if (!one && !(await opts.endpointAnswers())) { endpointLost = "gone"; break; }
+        results.push(one);
+        // Asked once, after the third refusal in a row (or the last text): a server that hangs
+        // on every document is found after three of them and not after fifty.
+        if (results.length === Math.min(3, chunk.length) && !results.some(r => r)
+          && !(await llm.embedBatch([KNOWN_GOOD_DOCUMENT]))[0]) { endpointLost = "refuses"; break; }
+      }
+      if (endpointLost) break;
     }
     const reqMs = Date.now() - reqStart;
     const tokensUsed = llm.lastBatchTokens;
@@ -745,32 +805,17 @@ export async function runBatchedEmbed(
     }
 
     console.error(`  batch ${qStart + 1}-${qEnd}/${queue.length} frags (${writes.length} ok, ${chunk.length - writes.length} failed) ${reqMs}ms${tokensUsed ? ` ${tokensUsed} tok` : ""}`);
+    for (const docIdx of new Set(chunk.map(item => item.docIdx))) await settle(docIdx);
   }
 
-  // Track embed state per document now that every batch has been processed.
-  // v0.11.0 semantics: mark synced ONLY when the WHOLE document succeeded (seq=0
-  // ok AND zero failed fragments) — a partial embed must not be silently
-  // permanent. Any failure → 'failed' so the worklist retries it, bounded by
-  // embed_attempts < 3 (attempts were incremented at markEmbedStart).
   for (let docIdx = 0; docIdx < docTasks.length; docIdx++) {
-    const { hash, path, fragments } = docTasks[docIdx]!;
-    const stats = perDoc[docIdx]!;
-    const mark = async (label: string, fn: () => void) => {
-      if (opts.markSafe) await opts.markSafe(label, fn); else fn();
-    };
-    if (stats.seq0Ok && stats.fail === 0) {
-      await mark("markEmbedSynced", () => s.markEmbedSynced(hash, opts.leaseGuard, fragments.length));
-    } else if (!stats.seq0Ok) {
-      // seq=0 failed (or every fragment did) — mark failed so seq=0 gets retried
-      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, stats.ok === 0 && stats.fail > 0 ? "all fragments failed" : "primary fragment (seq=0) failed", opts.leaseGuard));
-    } else {
-      await mark("markEmbedFailed", () => s.markEmbedFailed(hash, `${stats.fail} fragment(s) failed`, opts.leaseGuard));
+    await settle(docIdx); // documents without a fragment
+    if (!settled.has(docIdx) && perDoc[docIdx]!.started) {
+      await mark("returnEmbedAttempt", () => s.returnEmbedAttempt(docTasks[docIdx]!.hash, opts.leaseGuard));
     }
-    embedded++;
-    console.error(`  [${docIdx + 1}/${docTasks.length}] ${basename(path)}: ${stats.ok} ok, ${stats.fail} failed`);
   }
 
-  return { embedded, totalFragments, failedFragments, requestCount };
+  return { embedded, totalFragments, failedFragments, requestCount, endpointLost };
 }
 
 /**
@@ -1136,11 +1181,16 @@ export async function cmdEmbed(args: string[]) {
 
     // Use fragment-based pipeline: split documents into semantic fragments and embed each
     const hashes = s.getHashesNeedingFragments();
+    const sayGivenUp = (): number => {
+      const n = s.countGivenUpEmbeds();
+      if (n > 0) console.log(`${c.yellow}${n} document(s) given up after ${MAX_EMBED_ATTEMPTS} failed attempts: no vector search finds them, and no run tries them again. Bring them back with 'clawmem embed --requeue-hashes FILE'.${c.reset}`);
+      return n;
+    };
     if (hashes.length === 0) {
       // No-work run: routes through the SAME finalization as a working run (T10-M1) —
       // it must not skip end verification, silently exit zero on an unvalidated
       // endpoint, or persist/recalibrate a baseline without a verified end.
-      console.log(`${c.green}All documents already embedded${c.reset}`);
+      if (sayGivenUp() === 0) console.log(`${c.green}All documents already embedded${c.reset}`);
       await finalizeCanary(0, false);
       return;
     }
@@ -1162,6 +1212,7 @@ export async function cmdEmbed(args: string[]) {
     let embedded = 0;
     let totalFragments = 0;
     let failedFragments = 0;
+    let endpointLost: BatchedEmbedResult["endpointLost"] = false;
     const batchStart = Date.now();
 
     // Any HTTP remote embed endpoint — cloud API (CLAWMEM_EMBED_API_KEY set) or a
@@ -1209,10 +1260,12 @@ export async function cmdEmbed(args: string[]) {
         isLeaseLost: () => leaseLost,
         validateResult: bindAndValidate,
         markSafe: markSafeGlobal,
+        endpointAnswers: () => llm.remoteEmbedAnswers(),
       });
       embedded = result.embedded;
       totalFragments = result.totalFragments;
       failedFragments = result.failedFragments;
+      endpointLost = result.endpointLost;
     } else {
       // True local in-process fallback (no CLAWMEM_EMBED_URL configured at all):
       // sequential per-fragment embedding via node-llama-cpp — no network round
@@ -1304,6 +1357,11 @@ export async function cmdEmbed(args: string[]) {
     const totalSec = ((Date.now() - batchStart) / 1000).toFixed(1);
     console.log();
     console.log(`${c.green}Embedded ${embedded} documents (${totalFragments} fragments, ${failedFragments} failed) in ${totalSec}s${c.reset}`);
+    sayGivenUp();
+    if (endpointLost) {
+      console.error(`${c.red}Embed stopped: the embedding server ${endpointLost === "gone" ? "no longer answers" : "answers, but refuses every text"}. ${docTasks.length - embedded} document(s) stay on the list, no attempt was counted for them. Run 'clawmem embed' again when it works.${c.reset}`);
+      process.exitCode = 1;
+    }
 
     // End-of-run verification — shared finalization (T9-H1 + T10-M1); see finalizeCanary.
     await finalizeCanary(failedFragments, totalFragments > 0);
@@ -1346,6 +1404,7 @@ async function cmdStatus() {
   console.log(`  Database:   ${s.dbPath}`);
   console.log(`  Documents:  ${status.totalDocuments}`);
   console.log(`  Unembedded: ${status.needsEmbedding}`);
+  console.log(`  Given up:   ${s.countGivenUpEmbeds()}`);
   console.log(`  Vectors:    ${status.hasVectorIndex ? "yes" : "no"}`);
   console.log();
 
@@ -2591,6 +2650,7 @@ async function cmdServe(args: string[]) {
     return result;
   };
   const server = startServer(s, port, host, queryHandler);
+  noteServing(server.port); // the household's two servers may ask yoshiie while it is lent out
   // server.port, not the flag: `--port 0` binds an ephemeral port and this line names it.
   console.log(`ClawMem HTTP server listening on http://${host}:${server.port}`);
   console.log(`Token auth: ${process.env.CLAWMEM_API_TOKEN ? "enabled" : "disabled (set CLAWMEM_API_TOKEN)"}`);
