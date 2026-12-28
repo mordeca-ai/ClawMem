@@ -35,6 +35,7 @@
  */
 import { existsSync, readFileSync } from "fs";
 import type { Database } from "bun:sqlite";
+import { shownPath } from "./closed-collections.ts";
 import type { NamedCollection } from "./collections.ts";
 import { hashContent, parseDocument } from "./indexer.ts";
 import {
@@ -185,7 +186,12 @@ export function planBackfillMeta(
       continue;
     }
 
-    const parsed = parseDocument(content, row.path, col.content_type, col.frontmatter_map);
+    // Asked only when the header is broken: the warning must not name a closed collection's file.
+    const hidden = () => {
+      const shown = shownPath(db, row.collection, row.path);
+      return shown === row.path ? null : shown;
+    };
+    const parsed = parseDocument(content, row.path, col.content_type, col.frontmatter_map, hidden);
     if (parsed.frontmatter === "failed") {
       counts.parse_failed++;
       continue;

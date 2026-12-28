@@ -605,6 +605,14 @@ test("Delta 1: a frontmatter error in a closed collection names its place and qu
   );
   const open = await clawmem(f, ["reindex", "--force"], { env: OPEN });
   expect(open.stderr).toContain("unknown tag !<!zorblatt>");
+
+  // backfill-meta reads the same files again, with a parser call of its own.
+  const again = await clawmem(f, ["backfill-meta"]);
+  expect(again.code, again.all).toBe(0);
+  expect(plantedIn(again.all), again.all).toEqual([]);
+  expect(again.stderr).toContain("path=(closed collection)");
+  expect((await clawmem(f, ["collection", "open", CLOSED])).code).toBe(0);
+  expect((await clawmem(f, ["backfill-meta"])).stderr).toContain("path=plantedpath-tag.md");
 });
 
 describe("Delta 1: spelling and folders", () => {
