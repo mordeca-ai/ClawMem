@@ -55,6 +55,7 @@ import { resolveVault, type Vault } from "./vaults.ts";
 import {
   isContentClassified, SessionClassifier, sessionKeyFor, type SessionVerdict,
 } from "./classify.ts";
+import { hidesNames } from "./output-gate.ts";
 import { embedInputFingerprint } from "../embed-fingerprint.ts";
 
 /** How `authored_at` was obtained. Mirrors the CHECK in migration 004. */
@@ -1719,8 +1720,8 @@ async function loadOriginCollectionUnlocked(
   // explicit `--vault nsfw`, or any other collection, takes the unchanged path.
   // The pre-pass walks EVERY matched file, ignoring --month/--limit, so a
   // session's verdict never depends on which of its chunks this run selected.
-  const hidePath = isContentClassified(opts.collection);
-  const classified = hidePath && vault === "sfw";
+  const hidePath = hidesNames(opts.collection);
+  const classified = isContentClassified(opts.collection) && vault === "sfw";
   let pre: OriginPrePass = { sessionOf: new Map(), hashOf: new Map(), verdicts: new Map() };
   if (classified && opts.full) {
     pre = classifyOriginFiles(opts.root, files);

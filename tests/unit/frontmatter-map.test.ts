@@ -533,8 +533,8 @@ describe("A6: every indexing path honours the map", () => {
     it("pg reindex and origin-load each have exactly one parseDocument call, fed the map", () => {
       const reindex = read("pg/reindex.ts");
       expect([...reindex.matchAll(/\bparseDocument\(/g)].length).toBe(1);
-      expect(reindex).toContain("parseDocument(raw, rel, defaultContentType, frontmatterMap)");
-      expect(reindex).toContain("parseForReindex(stats, raw, rel, frontmatterMap, defaultContentType)");
+      expect(reindex).toContain("parseDocument(raw, rel, defaultContentType, frontmatterMap,");
+      expect(reindex).toContain("parseForReindex(stats, raw, rel, frontmatterMap, defaultContentType, hidesNames(name))");
       expect(reindex).toContain(
         "reindexCollection(c.name, c.path, c.pattern, opts, c.frontmatter_map, c.content_type)",
       );

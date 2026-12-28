@@ -1017,4 +1017,55 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     expect(full.out).toMatch(/^  0 left for the next run \(/m);
     expect(run("--full", "--dry-run").code).toBe(1);
   }, T);
+
+  it("no command names a planted file or quotes its header, whatever it prints (4k2sd.10)", async () => {
+    await base();
+    await closePool();
+    const PLANTS = ["plantedpath", "zorblatt", "wumpletype"];
+    const broken = "2026/09/plantedpath-broken__c00.md";
+    const plant = () => {
+      put(broken, "---\ntitle: !zorblatt x\n---\n\nplain\n");
+      put("2026/09/plantedpath-type__c00.md", chunk("plantedpath-type", 0, "assistant: t").replace("session-transcript", "wumpletype"));
+    };
+    const found = new Set<string>();
+    const run = (args: string[], open = false) => {
+      const env: Record<string, string | undefined> = { ...process.env, INDEX_PATH: join(configDir, "none.sqlite") };
+      if (open) env.CLAWMEM_OPEN_COLLECTIONS = "monchujo";
+      else delete env.CLAWMEM_OPEN_COLLECTIONS;
+      const p = Bun.spawnSync([process.execPath, "src/pg/cli.ts", ...args], { cwd: join(import.meta.dir, "../.."), env });
+      const all = p.stdout.toString() + p.stderr.toString();
+      const names = PLANTS.filter(w => all.includes(w));
+      if (open) names.forEach(w => found.add(w));
+      else expect({ args, names, all: names.length ? all : "" }).toEqual({ args, names: [], all: "" });
+      return { code: p.exitCode, all };
+    };
+    const load = ["origin-load", "--collection", "monchujo", "--no-embed"];
+    const reindex = ["reindex", "--collection", "monchujo", "--no-embed"];
+    plant();
+    for (const open of [false, true]) {
+      expect(run([...load, "--dry-run"], open).code).toBe(0);
+      const full = run([...load, "--full"], open);
+      expect(full.code).toBe(0);
+      expect(full.all).toMatch(/: 1 record\(s\) with no resolvable authored_at/);
+      // An empty file stops the load, and its error lists the file.
+      put(broken, "");
+      const stopped = run(load, open);
+      expect(stopped.code).toBe(1);
+      expect(stopped.all).toContain("1 of 11 files of monchujo cannot be read or are empty");
+      expect(stopped.all.includes("plantedpath-broken")).toBe(open);
+      plant();
+      expect(run(reindex, open).all).toContain("UNPARSEABLE FRONTMATTER: 1 document(s)");
+      rmSync(join(root, broken));
+      const gone = run(reindex, open);
+      expect(gone.all).toContain("deactivated: 1 document(s)");
+      expect(gone.all.includes("plantedpath-broken")).toBe(open);
+      plant();
+      for (const other of [
+        ["origin-lifecycle-sync", "--collection", "monchujo", "--sqlite-db", "/none/plantedpath__c1.md"],
+        ["status"], ["origin-partitions"], ["gc", "--dry-run"], ["no-such-command"],
+      ]) run(other, open);
+    }
+    // Control: with the collection opened the same runs do print all three.
+    expect([...found].sort()).toEqual([...PLANTS].sort());
+  }, T);
 });
