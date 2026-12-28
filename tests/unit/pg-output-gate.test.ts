@@ -119,6 +119,8 @@ test.each([
   expect(text).toContain("late");
   expect(text).not.toContain("plantedpath");
   expect(printed("docs", {}, last)).toContain("late 2026-09/plantedpath__c1.md");
+  // Another collection keeps all that bun prints of an error, its cause among it.
+  expect(printed("docs", {}, last.replace("+ name)", '+ name, { cause: new Error("root cause") })'))).toContain("root cause");
 });
 
 test("control: another collection, or an opened one, keeps every name", () => {

@@ -110,7 +110,7 @@ export function installOutputGate(): void {
   };
   for (const event of ["uncaughtException", "unhandledRejection"] as const) {
     process.on(event, (e: unknown) => {
-      console.error(!hiding && e instanceof Error ? e.stack : errorText(e));
+      console.error(hiding ? errorText(e) : e);
       process.exit(1);
     });
   }
