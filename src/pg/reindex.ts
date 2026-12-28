@@ -56,6 +56,7 @@ import {
 import { withClient } from "./client.ts";
 import { resolveVault, VAULTS, type Vault } from "./vaults.ts";
 import { embedInputFingerprint } from "../embed-fingerprint.ts";
+import { hidesNames, workingOn } from "./output-gate.ts";
 
 /** Mirrors indexer.ts's brace expansion — Bun.Glob has no brace support. */
 function expandBraces(pattern: string): string[] {
@@ -312,8 +313,9 @@ export function parseForReindex(
   rel: string,
   frontmatterMap?: FrontmatterMap,
   defaultContentType?: string,
+  hidePath = false,
 ): { body: string; meta: DocumentMeta; title: string } {
-  const parsedDoc = parseDocument(raw, rel, defaultContentType, frontmatterMap);
+  const parsedDoc = parseDocument(raw, rel, defaultContentType, frontmatterMap, () => (hidePath ? "(path not shown)" : null));
   const { body, meta, frontmatterError } = parsedDoc;
   // parseDocument already emitted the per-file warning; this is the COUNT
   // that reaches the summary (vn4rz.34).
@@ -645,7 +647,7 @@ export async function reindexCollection(
       continue;
     }
     const hash = hashContent(raw);
-    const { body, meta, title } = parseForReindex(stats, raw, rel, frontmatterMap, defaultContentType);
+    const { body, meta, title } = parseForReindex(stats, raw, rel, frontmatterMap, defaultContentType, hidesNames(name));
 
     // The retag backlog: counted here so the enum decision has a number attached
     // to it rather than a shrug.
@@ -793,7 +795,8 @@ export async function reindex(opts: ReindexOptions = {}): Promise<ReindexStats[]
   const out: ReindexStats[] = [];
   for (const c of listCollections()) {
     if (wanted.size > 0 && !wanted.has(c.name)) continue;
-    out.push(await reindexCollection(c.name, c.path, c.pattern, opts, c.frontmatter_map, c.content_type));
+    out.push(await workingOn(c.name, () =>
+      reindexCollection(c.name, c.path, c.pattern, opts, c.frontmatter_map, c.content_type)));
   }
   // CONTENT GC (master-harness-vn4rz.49): its own transactions, AFTER the whole
   // pass, so no document upsert of this run is still pending. Orphan-hood is
