@@ -1068,4 +1068,32 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     // Control: with the collection opened the same runs do print all three.
     expect([...found].sort()).toEqual([...PLANTS].sort());
   }, T);
+
+  it("reindex of everything hides the private collection only, in one run (4k2sd.10)", async () => {
+    await closePool();
+    const docs = join(configDir, "docs");
+    mkdirSync(docs, { recursive: true });
+    const bad = (word: string) => `---\ntitle: !${word} x\n---\n\nplain\n`;
+    put("2026/09/plantedpath-broken__c00.md", bad("zorblatt"));
+    writeFileSync(join(docs, "openpath-broken.md"), bad("quuxtag"));
+    const config = join(configDir, "index.yml");
+    const before = readFileSync(config, "utf-8");
+    writeFileSync(config, `${before}  docs:\n    path: ${docs}\n    pattern: "**/*.md"\n`);
+    try {
+      const env: Record<string, string | undefined> = { ...process.env };
+      delete env.CLAWMEM_OPEN_COLLECTIONS;
+      const run = (...flags: string[]) => {
+        const p = Bun.spawnSync([process.execPath, "src/pg/cli.ts", "reindex", "--no-embed", "--no-gc", ...flags],
+          { cwd: join(import.meta.dir, "../.."), env });
+        return p.stdout.toString() + p.stderr.toString();
+      };
+      for (const all of [run(), run("--collection", "docs,monchujo")]) {
+        expect(all.match(/UNPARSEABLE FRONTMATTER: 1 document/g)?.length).toBe(2);
+        for (const w of ["plantedpath", "zorblatt"]) expect(all).not.toContain(w);
+        for (const w of ["openpath-broken.md", "quuxtag"]) expect(all).toContain(w);
+      }
+    } finally {
+      writeFileSync(config, before);
+    }
+  }, T);
 });
