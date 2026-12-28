@@ -1073,27 +1073,38 @@ d("PG origin load writes only what is new (vn4rz.163)", () => {
     await closePool();
     const docs = join(configDir, "docs");
     mkdirSync(docs, { recursive: true });
-    const bad = (word: string) => `---\ntitle: !${word} x\n---\n\nplain\n`;
+    const bad = (word: string) => `---\ntitle: !${word} x\n---\n\nbody of ${word}\n`;
     put("2026/09/plantedpath-broken__c00.md", bad("zorblatt"));
     writeFileSync(join(docs, "openpath-broken.md"), bad("quuxtag"));
     const config = join(configDir, "index.yml");
     const before = readFileSync(config, "utf-8");
     writeFileSync(config, `${before}  docs:\n    path: ${docs}\n    pattern: "**/*.md"\n`);
+    // An embedding server that refuses and repeats what it was given.
+    const echo = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch: async req => new Response(await req.text(), { status: 400 }),
+    });
     try {
       const env: Record<string, string | undefined> = { ...process.env };
       delete env.CLAWMEM_OPEN_COLLECTIONS;
-      const run = (...flags: string[]) => {
-        const p = Bun.spawnSync([process.execPath, "src/pg/cli.ts", "reindex", "--no-embed", "--no-gc", ...flags],
-          { cwd: join(import.meta.dir, "../.."), env });
-        return p.stdout.toString() + p.stderr.toString();
+      env.CLAWMEM_EMBED_URL = `http://127.0.0.1:${echo.port}`;
+      env.CLAWMEM_NO_LOCAL_MODELS = "true";
+      const run = async (...flags: string[]) => {
+        const p = Bun.spawn([process.execPath, "src/pg/cli.ts", "reindex", "--no-gc", ...flags],
+          { cwd: join(import.meta.dir, "../.."), env, stdout: "pipe", stderr: "pipe" });
+        const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+        return out + err;
       };
-      for (const all of [run(), run("--collection", "docs,monchujo")]) {
+      for (const all of [await run(), await run("--collection", "docs,monchujo")]) {
+        expect(all).toContain("HTTP 400 (answer not shown)");
+        expect(all).toMatch(/HTTP 400: .*body of quuxtag/);
         expect(all.match(/UNPARSEABLE FRONTMATTER: 1 document/g)?.length).toBe(2);
         for (const w of ["plantedpath", "zorblatt"]) expect(all).not.toContain(w);
         for (const w of ["openpath-broken.md", "quuxtag"]) expect(all).toContain(w);
       }
     } finally {
       writeFileSync(config, before);
+      echo.stop(true);
     }
   }, T);
 });
