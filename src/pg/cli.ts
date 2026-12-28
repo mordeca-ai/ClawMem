@@ -427,6 +427,8 @@ async function main() {
         "                   and of those to be written only the ones of this month are\n" +
         "  --limit N        with --full: load the first N files. Otherwise: write at most N of\n" +
         "                   those that have to be written; unchanged files do not count\n" +
+        "  Names and header text of a collection that can hold private sessions are not printed.\n" +
+        "  To find a broken file: CLAWMEM_OPEN_COLLECTIONS=<name> before the command.\n" +
         "  Copies of private documents in the open database are removed in every case but --dry-run,\n" +
         "  whatever --month and --limit say, once the private copy is complete.",
       );

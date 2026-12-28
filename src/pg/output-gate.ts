@@ -52,7 +52,7 @@ const CHUNK = new RegExp(`[^${NOT_IN_A_NAME}]*__c\\d+(?![A-Za-z0-9])`, "gi");
 const SESSION = new RegExp(
   `[^${NOT_IN_A_NAME}]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[^${NOT_IN_A_NAME}]*`, "gi");
 /** What a server sent back with an error can repeat the text it was given. */
-const ANSWER = /(\bHTTP \d{3}): [\s\S]*/;
+const ANSWER = /(\bHTTP \d{3}|\bJSON Parse error): [\s\S]*/;
 
 export function withoutNames(text: string): string {
   return text
@@ -74,15 +74,20 @@ export function headerCounts(counts: Record<string, number>): string {
   return `${all.length} value(s) in ${all.reduce((n, [, v]) => n + v, 0)} document(s) ${HEADER_NOT_SHOWN}`;
 }
 
-/** The message of an error. The database quotes the value it refused, so then only its code. */
+/**
+ * The message of an error. The database quotes the value it refused, so then only its code; its
+ * errors are the ones with a severity (a file error has a code as well, and keeps its text).
+ */
 export function errorText(e: unknown): string {
-  const code = (e as { code?: unknown } | null)?.code;
-  if (hiding && typeof code === "string" && /^[0-9A-Z]{5}$/.test(code))
-    return `database error ${code} (text not shown)`;
+  const { code, severity } = (e ?? {}) as { code?: unknown; severity?: unknown };
+  if (hiding && severity !== undefined) return `database error ${String(code)} (text not shown)`;
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Puts the gate in front of the console and of both output streams of this process. */
+/**
+ * Puts the gate in front of the console and of both output streams of this process. A crash that
+ * nobody catches is printed here too: bun would print it itself, past the gate.
+ */
 export function installOutputGate(): void {
   for (const name of ["log", "info", "warn", "error", "debug"] as const) {
     const print = console[name].bind(console);
@@ -92,6 +97,22 @@ export function installOutputGate(): void {
       // A list of names has nothing left to say; the line above it gives the count.
       if (text.trim() !== NAME_NOT_SHOWN) print("%s", text);
     };
+  }
+  const { log } = console;
+  for (const name of ["table", "dir", "dirxml", "trace", "group", "groupCollapsed"] as const) {
+    const print = console[name].bind(console);
+    console[name] = (...args: unknown[]) => (hiding ? log(...args) : print(...args));
+  }
+  const assert = console.assert.bind(console);
+  console.assert = (ok?: boolean, ...args: unknown[]) => {
+    if (!hiding) assert(ok, ...args);
+    else if (!ok) console.error("Assertion failed", ...args);
+  };
+  for (const event of ["uncaughtException", "unhandledRejection"] as const) {
+    process.on(event, (e: unknown) => {
+      console.error(!hiding && e instanceof Error ? e.stack : errorText(e));
+      process.exit(1);
+    });
   }
   for (const stream of [process.stdout, process.stderr]) {
     const write = stream.write.bind(stream) as (chunk: unknown, ...rest: unknown[]) => boolean;

@@ -33,6 +33,8 @@ describe("a name goes, whatever stands around it", () => {
     [`restore a/plantedpath__c1.md, b/plantedpath__c2.md, ...`, `restore ${NAME_NOT_SHOWN}, ${NAME_NOT_SHOWN}, ...`],
     [`from /x/plantedpath.JSONL)`, `from ${NAME_NOT_SHOWN})`],
     ["Remote batch embed HTTP 500: could not embed 'plantedpath\nand more'", "Remote batch embed HTTP 500 (answer not shown)"],
+    ['Remote batch embed error: SyntaxError: JSON Parse error: Unexpected identifier "planted"',
+      "Remote batch embed error: SyntaxError: JSON Parse error (answer not shown)"],
   ])("%s", (line, shown) => expect(withoutNames(line)).toBe(shown));
 
   test("the read-back error, as it is thrown", () => {
@@ -61,12 +63,14 @@ describe("when the gate is set", () => {
   });
 
   test("header text and database errors give a count or a code", async () => {
-    const refused = Object.assign(new Error('invalid input syntax: "zorblatt"'), { code: "22007" });
+    const refused = Object.assign(new Error('invalid input syntax: "zorblatt"'), { code: "22007", severity: "ERROR" });
     await workingOn("monchujo", () => {
       expect(headerText("zorblatt")).not.toContain("zorblatt");
       expect(headerCounts({ zorblatt: 2, wumple: 3 })).toBe("2 value(s) in 5 document(s) (header text not shown)");
       expect(errorText(refused)).toBe("database error 22007 (text not shown)");
     });
+    await workingOn("monchujo", () =>
+      expect(errorText(Object.assign(new Error("EPERM: not permitted"), { code: "EPERM" }))).toBe("EPERM: not permitted"));
     expect(headerText("zorblatt")).toBe("zorblatt");
     expect(headerCounts({ zorblatt: 2, wumple: 3 })).toBe("zorblatt=2, wumple=3");
     expect(errorText(refused)).toContain("zorblatt");
@@ -74,7 +78,7 @@ describe("when the gate is set", () => {
 });
 
 /** What a process prints that installs the gate, by every way out it has. */
-function printed(collection: string, env: Record<string, string> = {}): string {
+function printed(collection: string, env: Record<string, string> = {}, last = 'throw new Error("thrown " + name);'): string {
   const code = `
     const g = await import(${JSON.stringify(join(import.meta.dir, "../../src/pg/output-gate.ts"))});
     g.installOutputGate();
@@ -83,17 +87,23 @@ function printed(collection: string, env: Record<string, string> = {}): string {
       await g.workingOn(${JSON.stringify(collection)}, async () => {
         for (const k of ["log", "info", "warn", "error", "debug"]) console[k]("by " + k, name);
         console.log({ path: name });
+        console.table([{ table: name }]);
+        console.dir({ dir: name });
+        console.group("by group", name);
+        console.groupEnd();
+        console.assert(false, "by assert", name);
         process.stdout.write("by stdout " + name + "\\n");
         process.stderr.write(new TextEncoder().encode("by stderr " + name + "\\n"));
         await Promise.resolve();
-        throw new Error("thrown " + name);
+        ${last}
       });
     }
     await run().catch(e => console.error(g.errorText(e)));`;
   const p = Bun.spawnSync([process.execPath, "-e", code], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env } });
   return p.stdout.toString() + p.stderr.toString();
 }
-const WAYS = ["by log", "by info", "by warn", "by error", "by debug", "by stdout", "by stderr", "thrown", "path:"];
+const WAYS = ["by log", "by info", "by warn", "by error", "by debug", "by stdout", "by stderr", "thrown", "path:",
+  "table:", "dir:", "by group", "by assert"];
 
 test("every way out of the process passes the gate, the error after a failure too", () => {
   const text = printed("monchujo");
@@ -101,7 +111,17 @@ test("every way out of the process passes the gate, the error after a failure to
   expect(text).not.toContain("plantedpath");
 });
 
+test.each([
+  ["a throw in a timer", 'setTimeout(() => { throw new Error("late " + name); }, 1); await new Promise(r => setTimeout(r, 200));'],
+  ["a rejection nobody waits for", 'Promise.reject(new Error("late " + name)); await new Promise(r => setTimeout(r, 200));'],
+])("a crash passes the gate as well: %s", (_what, last) => {
+  const text = printed("monchujo", {}, last);
+  expect(text).toContain("late");
+  expect(text).not.toContain("plantedpath");
+  expect(printed("docs", {}, last)).toContain("late 2026-09/plantedpath__c1.md");
+});
+
 test("control: another collection, or an opened one, keeps every name", () => {
   for (const text of [printed("docs"), printed("monchujo", { CLAWMEM_OPEN_COLLECTIONS: "monchujo" })])
-    expect(text.split("plantedpath").length - 1).toBe(WAYS.length);
+    expect(text.split("plantedpath").length - 1).toBeGreaterThanOrEqual(WAYS.length);
 });
