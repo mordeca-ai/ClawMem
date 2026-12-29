@@ -201,13 +201,16 @@ export interface OriginLoadOptions {
 /**
  * The SOLE parseDocument call on the origin-load path (master-harness-wzwh8.1),
  * exported so the frontmatter_map threading is testable without a Postgres.
+ * `hidePath`: the collection can hold private sessions, so a warning about a
+ * broken header names neither the file nor a word of the header.
  */
 export function parseOriginDocument(
   raw: string,
   rel: string,
   frontmatterMap?: FrontmatterMap,
+  hidePath = false,
 ): { body: string; meta: DocumentMeta } {
-  const { body, meta } = parseDocument(raw, rel, undefined, frontmatterMap);
+  const { body, meta } = parseDocument(raw, rel, undefined, frontmatterMap, () => (hidePath ? "(path not shown)" : null));
   return { body, meta };
 }
 
@@ -1062,9 +1065,9 @@ export function missingFragments(expected: number, storedSeqs: number[]): number
 export function deriveOriginRecord(
   raw: string,
   rel: string,
-  opts: { frontmatterMap?: FrontmatterMap },
+  opts: { frontmatterMap?: FrontmatterMap; hidePath: boolean },
 ): { record: OriginRecord; body: string } {
-  const { body, meta } = parseOriginDocument(raw, rel, opts.frontmatterMap);
+  const { body, meta } = parseOriginDocument(raw, rel, opts.frontmatterMap, opts.hidePath);
   // Two reads of the same frontmatter, on purpose: `meta` for the narrowed
   // curated keys (title), `m` for the origin key set parseDocument drops.
   const m = rawFrontmatter(raw);
@@ -1476,7 +1479,7 @@ const FILES_PER_READ = 64;
 export async function surveyOriginFiles(
   root: string,
   files: string[],
-  opts: { frontmatterMap?: FrontmatterMap; classified: boolean; onProgress: (m: string) => void },
+  opts: { frontmatterMap?: FrontmatterMap; classified: boolean; hidePath: boolean; onProgress: (m: string) => void },
 ): Promise<{ surveyed: Map<string, SurveyedFile>; verdicts: Map<string, SessionVerdict> }> {
   const kept = new Map<string, string>();
   const keep = <T>(v: T): T => {
@@ -1716,7 +1719,8 @@ async function loadOriginCollectionUnlocked(
   // explicit `--vault nsfw`, or any other collection, takes the unchanged path.
   // The pre-pass walks EVERY matched file, ignoring --month/--limit, so a
   // session's verdict never depends on which of its chunks this run selected.
-  const classified = isContentClassified(opts.collection) && vault === "sfw";
+  const hidePath = isContentClassified(opts.collection);
+  const classified = hidePath && vault === "sfw";
   let pre: OriginPrePass = { sessionOf: new Map(), hashOf: new Map(), verdicts: new Map() };
   if (classified && opts.full) {
     pre = classifyOriginFiles(opts.root, files);
@@ -1749,7 +1753,7 @@ async function loadOriginCollectionUnlocked(
   let delta: OriginDelta | null = null;
   if (!opts.full) {
     const { surveyed, verdicts } = await surveyOriginFiles(opts.root, files, {
-      frontmatterMap: opts.frontmatterMap, classified,
+      frontmatterMap: opts.frontmatterMap, classified, hidePath,
       onProgress: m => log(`[${opts.collection}] ${m}`),
     });
     if (classified) requireAllRead(opts.collection, files, rel => surveyed.has(rel));
@@ -1918,7 +1922,7 @@ async function loadOriginCollectionUnlocked(
       continue;
     }
 
-    const { record, body } = deriveOriginRecord(raw, rel, opts);
+    const { record, body } = deriveOriginRecord(raw, rel, { frontmatterMap: opts.frontmatterMap, hidePath });
     const { hash, title, authoredAt, recordType, recordTypeRaw: rtRaw } = record;
     // Not the text the verdict was taken from: what is private in it now would go
     // where the older text belonged. The next run reads it anew.

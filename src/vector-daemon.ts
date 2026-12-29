@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import type { Socket } from "bun";
 import { searchVecMatch, hydrateVecResults, VecReadModelMismatchError, type Store, type SearchResult } from "./store.ts";
+import { leftOutOf } from "./closed-collections.ts";
 
 // Newline-delimited JSON, one request/response per connection. A query string and a list of
 // {hash_seq, distance} are both small; anything over this cap is a protocol violation, so both sides
@@ -300,7 +301,11 @@ export async function searchVecBounded(
   let results: SearchResult[];
   switch (outcome.status) {
     case "ok":
-      results = hydrateVecResults(store.db, outcome.results, limit, collectionId, collections, dateRange);
+      // Closed collections (4k2sd.2): the daemon scans everything, so dropping them from its hits
+      // would leave too few. The in-process search reads only what is open.
+      results = leftOutOf(store.db, collections).length > 0
+        ? await store.searchVec(query, model, limit, collectionId, collections, dateRange, deadlineMs)
+        : hydrateVecResults(store.db, outcome.results, limit, collectionId, collections, dateRange);
       break;
     case "absent":
       results = await store.searchVec(query, model, limit, collectionId, collections, dateRange, deadlineMs);

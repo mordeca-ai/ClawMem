@@ -36,6 +36,7 @@ import { embedArmOf, parseEmbedInputFp, sentEmbedInput, sha256Hex } from "./embe
 import { buildEmbedFrontmatter } from "./embed-input.ts";
 import { splitDocument } from "./splitter.ts";
 import { canonicalDocId, type Store } from "./store.ts";
+import { shownPath } from "./closed-collections.ts";
 
 export const CANARY_PROBE_VERSION = 2;
 
@@ -526,7 +527,7 @@ export async function runSampledVectorValidation(
     const storedBuf = new Uint8Array(stored.embedding);
     const storedVec = new Float32Array(storedBuf.buffer, storedBuf.byteOffset, storedBuf.byteLength / 4);
 
-    const where = `${canonical.collection}/${canonical.path}#${row.seq}`;
+    const where = `${canonical.collection}/${shownPath(s.db, canonical.collection, canonical.path)}#${row.seq}`;
     const pre = classifyStoredVectorPreEmbed(row.embed_input_fp, fragText);
     if (pre) {
       result.definitiveFailures.push(`${pre.kind}: ${where} — ${pre.detail}`);

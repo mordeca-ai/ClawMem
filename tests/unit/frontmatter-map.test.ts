@@ -541,7 +541,7 @@ describe("A6: every indexing path honours the map", () => {
 
       const origin = read("pg/origin.ts");
       expect([...origin.matchAll(/\bparseDocument\(/g)].length).toBe(1);
-      expect(origin).toContain("parseOriginDocument(raw, rel, opts.frontmatterMap)");
+      expect(origin).toContain("parseOriginDocument(raw, rel, opts.frontmatterMap, opts.hidePath)");
       expect(read("pg/cli.ts")).toContain("frontmatterMap: c.frontmatter_map");
     });
   });
