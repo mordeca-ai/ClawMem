@@ -17,6 +17,7 @@ import { enrichResults, fuseAndRerank, toRanked, RERANK_DEGENERATE_FLOOR } from 
 import { applyCompositeScoring, hasRecencyIntent, type EnrichedResult } from "./memory.ts";
 import { applyMMRDiversity } from "./mmr.ts";
 import { listCollections, collectionIndexOptions } from "./collections.ts";
+import { ClosedCollectionError, refuseRoute } from "./closed-collections.ts";
 import { runCausalRetrieval, hasCausalSignal, hasTimelineSignal } from "./causal-retrieval.ts";
 import { capCausalWire } from "./causal-reader.ts";
 import { getDefaultLlamaCpp } from "./llm.ts";
@@ -897,6 +898,9 @@ const QUERY_ROUTE = "POST /query";
 
 const routeName = (route: Route): string => `${route.method} ${route.path}`;
 
+/** Every route this server can answer, by name: what is open when the setting is unset. */
+export const allServeRoutes = (): string[] => [QUERY_ROUTE, ...routes.map(routeName)];
+
 /**
  * The routes the setting opens, by name: null when it is unset, which opens all of them.
  * Throws on an empty value or an entry that is not a known route, so a typo stops the start
@@ -904,7 +908,7 @@ const routeName = (route: Route): string => `${route.method} ${route.path}`;
  */
 export function parseServeRoutes(raw: string | undefined): ReadonlySet<string> | null {
   if (raw === undefined) return null;
-  const known = [QUERY_ROUTE, ...routes.map(routeName)];
+  const known = allServeRoutes();
   const entries = raw.split(",").map(entry => entry.trim());
   const bad = entries.filter(entry => !known.includes(entry));
   if (bad.length > 0) {
@@ -994,7 +998,8 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
             body.rerank as boolean | undefined,
           ));
         } catch (err: any) {
-          if (err instanceof QueryRequestError) {
+          // A closed collection (403) is an answer like the request errors below; the service goes on.
+          if (err instanceof QueryRequestError || err instanceof ClosedCollectionError) {
             console.error(`[clawmem-server] POST /query refused (${err.status}): ${err.message}`);
             return jsonError(err.message, err.status);
           }
@@ -1008,8 +1013,14 @@ export function startServer(store: Store, port: number = 7438, host: string = "1
       }
 
       try {
+        // Checked per request too: a collection can be closed while the server runs.
+        refuseRoute(store.db, routeName(route));
         return await route.handler(req, url, store);
       } catch (err: any) {
+        if (err instanceof ClosedCollectionError) {
+          console.error(`[clawmem-server] ${routeName(route)} refused (${err.status}): ${err.message}`);
+          return jsonError(err.message, err.status);
+        }
         console.error(`[clawmem-server] ${req.method} ${url.pathname} error:`, err);
         return jsonError(`Internal error: ${err.message}`, 500);
       }

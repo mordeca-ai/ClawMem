@@ -39,14 +39,17 @@ function releaseScoped(): void {
   scoped = null;
 }
 
-function scopedStoreFor(scopeId: string, dbPath: string, collections: string[], mmapBytes: number): Store | null {
+/** What a leg searches: named collections, or everything but the closed ones the caller read. */
+type LegScope = { collections?: string[]; leaveOut?: string[] };
+
+function scopedStoreFor(scopeId: string, dbPath: string, scope: LegScope, mmapBytes: number): Store | null {
   if (scoped?.scopeId === scopeId) return scoped.store;
   releaseScoped();
   resetVecScopeScanStats();
   let ro: Store | null = null;
   try {
     ro = createStore(dbPath, { readonly: true, mmapBytes });
-    if (enableVecScopeCache(ro.db) && prepareScopedVecScan(ro.db, { collections }, false)) {
+    if (enableVecScopeCache(ro.db) && prepareScopedVecScan(ro.db, scope, false)) {
       scoped = { scopeId, store: ro };
       return ro;
     }
@@ -64,33 +67,34 @@ function scopedStoreFor(scopeId: string, dbPath: string, collections: string[], 
  * (measured on Bun 1.3.13), so it would escape the deadline.
  */
 async function runScopedLeg(
-  scopeId: string, dbPath: string, model: string, query: string, limit: number, collections: string[], mmapBytes: number,
+  scopeId: string, dbPath: string, model: string, query: string, limit: number, scope: LegScope, mmapBytes: number,
   timing?: Record<string, number>,
 ): Promise<{ results: SearchResult[]; scopeStats: VecScopeScanStats }> {
-  const ro = scopedStoreFor(scopeId, dbPath, collections, mmapBytes);
+  const ro = scopedStoreFor(scopeId, dbPath, scope, mmapBytes);
+  const search = (st: Store) => st.searchVec(query, model, limit, undefined, scope.collections, undefined, undefined, scope.leaveOut);
   let results: SearchResult[];
   if (ro) {
     try {
-      const leg = ro.searchVec(query, model, limit, undefined, collections);
+      const leg = search(ro);
       leg.catch(() => {}); // Observed below; stops an early rejection reading as unhandled.
       await new Promise(resolve => setTimeout(resolve, 0));
       const loadStarted = performance.now();
-      try { await prewarmScopedVecScan(ro.db, ro.dbPath, { collections }, 1); }
+      try { await prewarmScopedVecScan(ro.db, ro.dbPath, scope, 1); }
       finally { if (timing) timing.scope_load_ms = performance.now() - loadStarted; }
       results = await leg;
     } catch (e) {
       rethrowIfFatalVectorError(e);
-      results = await storeFor(dbPath).searchVec(query, model, limit, undefined, collections);
+      results = await search(storeFor(dbPath));
     }
   } else {
-    results = await storeFor(dbPath).searchVec(query, model, limit, undefined, collections);
+    results = await search(storeFor(dbPath));
   }
   return { results, scopeStats: vecScopeScanStats() };
 }
 
 self.onmessage = async (ev: MessageEvent) => {
   const { id, dbPath, model, query, limit, collections, detailed, dateRange, excludeCollections, warm, scopeId, mmapBytes,
-    requestId, legIndex, queuedAt } = ev.data;
+    requestId, legIndex, queuedAt, leaveOut } = ev.data;
   if (ev.data.releaseScoped) {
     releaseScoped();
     return;
@@ -104,7 +108,7 @@ self.onmessage = async (ev: MessageEvent) => {
   try {
     if (!warm) vecLegTestSeam("entry", query); // test-only: inert unless its env vars are set
     if (scopeId) {
-      const results = await measure(() => runScopedLeg(scopeId, dbPath, model, query, limit, collections, mmapBytes, timing));
+      const results = await measure(() => runScopedLeg(scopeId, dbPath, model, query, limit, { collections, leaveOut }, mmapBytes, timing));
       self.postMessage({ id, ok: true, results });
       return;
     }
@@ -116,8 +120,8 @@ self.onmessage = async (ev: MessageEvent) => {
       return;
     }
     const results = detailed
-      ? await measure(() => st.searchVecDetailed(query, model, limit, { collections, dateRange, excludeCollections }))
-      : await measure(() => st.searchVec(query, model, limit, undefined, collections));
+      ? await measure(() => st.searchVecDetailed(query, model, limit, { collections, dateRange, excludeCollections, leaveOut }))
+      : await measure(() => st.searchVec(query, model, limit, undefined, collections, undefined, undefined, leaveOut));
     self.postMessage({ id, ok: true, results });
   } catch (e) {
     self.postMessage({

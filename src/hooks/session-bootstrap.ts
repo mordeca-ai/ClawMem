@@ -20,6 +20,7 @@ import {
 } from "../hooks.ts";
 import { sanitizeSnippet } from "../promptguard.ts";
 import { getProfile } from "../profile.ts";
+import { includesName, leftOutOf } from "../closed-collections.ts";
 import { hostname } from "os";
 
 // =============================================================================
@@ -57,7 +58,10 @@ export async function sessionBootstrap(
   let totalTokens = 0;
 
   // 0. User profile (highest priority)
-  const profileSection = getProfileSection(store, PROFILE_TOKEN_BUDGET);
+  // Closed collections (4k2sd.2): the stored profile and the session summaries do not say which
+  // documents they were made from, so both stay out while anything is closed.
+  const closed = leftOutOf(store.db);
+  const profileSection = closed.length > 0 ? null : getProfileSection(store, PROFILE_TOKEN_BUDGET);
   if (profileSection) {
     const tokens = estimateTokens(profileSection.text);
     if (totalTokens + tokens <= TOTAL_TOKEN_BUDGET) {
@@ -68,7 +72,7 @@ export async function sessionBootstrap(
   }
 
   // 1. Latest handoff
-  const handoffSection = getLatestHandoff(store, HANDOFF_TOKEN_BUDGET);
+  const handoffSection = getLatestHandoff(store, HANDOFF_TOKEN_BUDGET, closed);
   if (handoffSection) {
     const tokens = estimateTokens(handoffSection.text);
     if (totalTokens + tokens <= TOTAL_TOKEN_BUDGET) {
@@ -159,7 +163,8 @@ function getProfileSection(
 
 function getLatestHandoff(
   store: Store,
-  maxTokens: number
+  maxTokens: number,
+  closed: readonly string[]
 ): { text: string; paths: string[] } | null {
   // Get most recent session with a handoff
   const sessions = store.getRecentSessions(5);
@@ -183,7 +188,7 @@ function getLatestHandoff(
   if (parts.length >= 2) {
     const collection = parts[0]!;
     const path = parts.slice(1).join("/");
-    const docInfo = store.findActiveDocument(collection, path);
+    const docInfo = includesName(closed, collection) ? null : store.findActiveDocument(collection, path);
     if (docInfo) {
       const body = store.getDocumentBody({ filepath: handoffPath, displayPath: handoffPath } as any);
       if (body) {
@@ -194,7 +199,7 @@ function getLatestHandoff(
   }
 
   // Fall back to session summary
-  if (withHandoff.summary) {
+  if (withHandoff.summary && closed.length === 0) {
     const text = `### Last Session\n${smartTruncate(withHandoff.summary, maxTokens * 4)}`;
     return { text, paths: [] };
   }

@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { dirname, join, resolve } from "path";
 import type { Store, DocumentRow, SessionRecord } from "./store.ts";
 import { listCollections } from "./collections.ts";
+import { markedCollections } from "./closed-collections.ts";
 
 // =============================================================================
 // Config
@@ -168,7 +169,7 @@ export function getDecisionsForDirectory(store: Store, dirPath: string): Documen
   const cutoffStr = cutoff.toISOString();
 
   // §51.1 D13: content-currency caller — cutoff on effectiveAt
-  const allDecisions = store.getDocumentsByType("decision", 50, { orderBy: "effective" });
+  const allDecisions = store.getDocumentsByType("decision", 50, { orderBy: "effective", forEverybody: true });
   const results: DocumentRow[] = [];
 
   for (const d of allDecisions) {
@@ -195,6 +196,9 @@ export function getDecisionsForDirectory(store: Store, dirPath: string): Documen
 }
 
 function getSessionsForDirectory(store: Store, dirPath: string): SessionRecord[] {
+  // Closed collections (4k2sd.2): a summary does not say what it was made from, and a CLAUDE.md is
+  // for everybody, so none is written while anything is marked.
+  if (markedCollections(store.db).length > 0) return [];
   const sessions = store.getRecentSessions(10);
   const results: SessionRecord[] = [];
 

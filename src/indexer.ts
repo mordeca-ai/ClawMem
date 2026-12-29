@@ -11,6 +11,7 @@ import { basename, relative } from "path";
 import matter from "gray-matter";
 import { createHash } from "crypto";
 import type { Store } from "./store.ts";
+import { shownPath } from "./closed-collections.ts";
 import { inferContentType, confidenceScore, type ContentType, type HalfLifeTable } from "./memory.ts";
 import { getDefaultLlamaCpp } from "./llm.ts";
 import {
@@ -407,12 +408,16 @@ export function extractTitle(content: string, filename: string): string {
  * undefined = canonical keys only, byte-for-byte the pre-map behaviour. Every
  * indexing path passes it from the same collection config entry (sqlite via
  * collectionIndexOptions, pg reindex / origin-load from the listed collection).
+ *
+ * `hiddenPath` stands in for the path of a closed collection's document in a warning. The parser's
+ * message quotes the frontmatter, so then only the place of the error is named.
  */
 export function parseDocument(
   content: string,
   relativePath: string,
   defaultContentType?: string,
   frontmatterMap?: FrontmatterMap,
+  hiddenPath: () => string | null = () => null,
 ): ParsedDocument {
   // gray-matter coerces YAML values: `title: 2023-09-27` → Date, `title: true` → boolean.
   // All frontmatter fields must be runtime-checked to prevent SQLite binding errors.
@@ -510,8 +515,11 @@ export function parseDocument(
     // A malformed document must STAY malformed and become VISIBLE — the fix is
     // never to widen the parser or pre-sanitize the YAML.
     const message = (err instanceof Error ? err.message : String(err)).split("\n")[0]!;
+    const hidden = hiddenPath();
+    const at = (err as { mark?: { line: number; column: number } } | null)?.mark;
+    const place = at ? `at line ${at.line + 1}, column ${at.column + 1}` : "place unknown";
     console.warn(
-      `[indexer] frontmatter parse FAILED path=${relativePath} error=${JSON.stringify(message)} ` +
+      `[indexer] frontmatter parse FAILED path=${hidden ?? relativePath} error=${JSON.stringify(hidden === null ? message : place)} ` +
       `— title/description/tags/domain/workstream DROPPED, content_type fell back to inference, ` +
       `raw frontmatter retained in body (will be embedded as prose)`,
     );
@@ -726,6 +734,8 @@ export async function indexCollection(
       if (shouldExclude(relativePath)) continue;
 
       activePaths.add(relativePath);
+      const shown = () => shownPath(store.db, collectionName, relativePath);
+      const hidden = () => (shown() === relativePath ? null : shown());
       const absolutePath = `${collectionPath}/${relativePath}`;
 
       let content: string;
@@ -759,7 +769,7 @@ export async function indexCollection(
         // only claimable state, adopted by the first writer to touch it.
         if (existingRow?.origin != null && existingRow.origin !== rowOrigin) {
           console.warn(
-            `[indexer] ownership collision: ${collectionName}/${relativePath} is ` +
+            `[indexer] ownership collision: ${collectionName}/${shown()} is ` +
             `'${existingRow.origin}'-owned; ${rowOrigin === "api" ? "import" : "filesystem"} write skipped`,
           );
           continue;
@@ -786,7 +796,7 @@ export async function indexCollection(
           if (existingRow.authored_at === null && content.startsWith("---")) {
             const fmEnd = content.indexOf("\n---", 3);
             if (fmEnd !== -1 && content.slice(0, fmEnd).includes("authored_at")) {
-              const { meta: adoptMeta } = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap);
+              const { meta: adoptMeta } = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap, hidden);
               if (typeof adoptMeta.authored_at === "string") {
                 store.updateDocumentMeta(existing.id, { authored_at: adoptMeta.authored_at });
                 stats.dated++;
@@ -798,7 +808,7 @@ export async function indexCollection(
           // replacement written AFTER the tombstone is linked without touching
           // the superseded file. Only these rows pay the parse.
           if (existingRow.invalidation_source === FRONTMATTER_INVALIDATION_SOURCE && existingRow.superseded_by === null) {
-            const { meta: tombMeta } = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap);
+            const { meta: tombMeta } = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap, hidden);
             if (tombMeta.invalidation?.supersededBy) {
               supersessionQueue.push({ docId: existing.id, ref: tombMeta.invalidation.supersededBy });
             }
@@ -816,7 +826,7 @@ export async function indexCollection(
         // only. modified_at is preserved, stored confidence stays untouched,
         // and no A-MEM enrichment is queued — re-mining an existing vault dates
         // documents without operational side-effects.
-        const parsedDoc = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap);
+        const parsedDoc = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap, hidden);
         noteFrontmatterVocab(frontmatterVocab, parsedDoc);
         const { body, meta } = parsedDoc;
         const title = (typeof meta.title === "string" && meta.title) ? meta.title : extractTitle(body, relativePath);
@@ -917,14 +927,14 @@ export async function indexCollection(
         // operator action, never an indexing side effect.
         if (inactiveRow && inactiveRow.origin != null && inactiveRow.origin !== rowOrigin) {
           console.warn(
-            `[indexer] ownership collision: ${collectionName}/${relativePath} (inactive) is ` +
+            `[indexer] ownership collision: ${collectionName}/${shown()} (inactive) is ` +
             `'${inactiveRow.origin}'-owned; ${rowOrigin === "api" ? "import" : "filesystem"} write skipped`,
           );
           continue;
         }
         const inactive = inactiveRow;
 
-        const parsedDoc = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap);
+        const parsedDoc = parseDocument(content, relativePath, options?.defaultContentType, options?.frontmatterMap, hidden);
         noteFrontmatterVocab(frontmatterVocab, parsedDoc);
         const { body, meta } = parsedDoc;
         const title = (typeof meta.title === "string" && meta.title) ? meta.title : extractTitle(body, relativePath);
