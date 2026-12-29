@@ -4,6 +4,20 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.102 — dependency findings closed, and a collection can be closed
+
+`clawmem collection close <name>` closes a collection: searches leave it out, and naming it is refused (exit 3, or `403` from `clawmem serve`). `clawmem collection open <name>` takes that back. A caller with a gate of its own opens it for its own process with `CLAWMEM_OPEN_COLLECTIONS=<name>`. The marker is a row in the index and is read on every search, so nothing has to restart, but a server from before this version never learns of it: restart those first. Commands and routes that print stored text by another way refuse while anything is closed, and so does every MCP tool. With nothing closed, the output is the same as before. See [closed collections](docs/reference/cli.md#closed-collections).
+
+- Vector search without `-c` compares every open vector while something is closed, so a mostly closed index still gives the full number of hits.
+- The list of commands, hooks, routes and MCP tools in the tests comes from the code. A new one without a rule fails.
+- tests/unit/closed-collections.test.ts, closed-collections-search.test.ts and closed-collections-service.test.ts plant one session in every place that could show it, and look for it in the raw output of the real CLI, service and MCP server.
+- A warning about a broken header no longer names the file or quotes the header when the file is in a closed collection (`backfill-meta`), or when its collection can hold private sessions (Postgres origin load, for either database). (4k2sd.2)
+- Updated the dependency lock file to close five critical findings: node-llama-cpp 3.22.4 (which brings simple-git 4.3.0, cmake-js 8.0.1 and tar 7.5.24), cross-spawn 7.1.2 and proxy-addr 2.0.8. No change to behaviour. (xbgy1.212)
+- A second, separate commit moves eleven more packages inside their present ranges and closes 23 high findings, among them the MCP SDK (1.32.3), hono, fast-uri and zod. tar stays at 7.5.24 until cmake-js allows tar 8. (xbgy1.212)
+- With the new MCP SDK a tool call without `arguments` is taken as an empty call; it used to fail. 14 tools accept that, among them `reindex` and `lifecycle_sweep` (which still only previews by default). (xbgy1.212)
+
+---
+
 ## v0.36.101 — Whole documents in Postgres, no lost tries in an outage, no model call while the host is lent
 
 - Postgres load of transcripts: only new or changed text is written, a private session never leaves parts in the open database (vn4rz.163).
