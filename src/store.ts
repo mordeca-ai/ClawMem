@@ -64,6 +64,7 @@ import {
 import { parseLegacyEdgeWitness } from "./causal-reader.ts";
 import { queryExpansionDisabled, uniquePhysicalResults } from "./search-utils.ts";
 import { vecScanTestSeam } from "./vec-scan-test-seam.ts";
+import { reportVecSource, vecPostgresSettings, type VecSourceSettings } from "./vec-source.ts";
 import {
   canonicalVecTableDim,
   clearResidentScopes,
@@ -4722,7 +4723,7 @@ function assertQueryEmbedModelConsistent(db: Database, endpointModel: string): v
 // daemon can run JUST this half on the long-lived watcher — keeping the blocking MATCH off the hook's
 // event loop — while the hook hydrates locally via hydrateVecResults(). In-process searchVec() below
 // composes the two, so its public contract is unchanged.
-export type VecSearchTimingPhase = "embed_ms" | "scope_wait_ms" | "scan_ms";
+export type VecSearchTimingPhase = "embed_ms" | "scope_wait_ms" | "scan_ms" | "pg_ms";
 const vecSearchTimingContext = new AsyncLocalStorage<(phase: VecSearchTimingPhase, ms: number) => void>();
 
 /** Keep each leg's timings separate even when embeddings overlap in the in-process path. */
@@ -4742,11 +4743,17 @@ async function timeVecSearch<T>(phase: VecSearchTimingPhase, run: () => Promise<
 }
 
 export async function searchVecMatch(db: Database, query: string, model: string, limit: number = 20, deadlineMs?: number): Promise<{ hash_seq: string; distance: number }[]> {
+  const embedResult = await embedForVecSearch(db, query, model, deadlineMs);
+  return embedResult ? scanVecMatch(db, query, embedResult.embedding, limit, deadlineMs) : [];
+}
+
+/** Embed the query and check it against the stored vectors. Null: no vectors here, or no embedding. */
+async function embedForVecSearch(db: Database, query: string, model: string, deadlineMs?: number): Promise<{ embedding: number[]; model: string } | null> {
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
-  if (!tableExists) return [];
+  if (!tableExists) return null;
 
   const embedResult = await timeVecSearch("embed_ms", () => getEmbedding(query, model, true, deadlineMs));
-  if (!embedResult) return [];
+  if (!embedResult) return null;
 
   // W1: read-path embedding-model consistency gate + dimension check via the SHARED guard
   // (same guard the eval-only precomputed-vector entry runs — the two paths cannot diverge).
@@ -4754,8 +4761,10 @@ export async function searchVecMatch(db: Database, query: string, model: string,
   // cosine-meaningless results. Cached per (db, model) — the DISTINCT runs at most once per
   // model per process.
   assertQueryVectorCompatible(db, embedResult.model, embedResult.embedding.length);
+  return embedResult;
+}
 
-  const embedding = embedResult.embedding;
+async function scanVecMatch(db: Database, query: string, embedding: number[], limit: number, deadlineMs?: number): Promise<{ hash_seq: string; distance: number }[]> {
   vecScanTestSeam(query);
 
   // Guard-defect fix: the caller's Promise.race(vectorTimeout) cannot interrupt the SYNCHRONOUS
@@ -4846,11 +4855,26 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
     display_path: string; title: string; modified_at: string;
     fragment_type: string | null; fragment_label: string | null;
   }[]).filter(row => requestedHashSeqs.has(row.hash_seq));
+  return bestVecDocuments(db, docRows, row => distanceMap.get(row.hash_seq) ?? 1, limit);
+}
 
+interface VecDocRow {
+  hash: string;
+  pos: number;
+  filepath: string;
+  display_path: string;
+  title: string;
+  modified_at: string;
+  fragment_type: string | null;
+  fragment_label: string | null;
+}
+
+/** Passage rows to results: the best passage of each document, nearest first, bodies for those only. */
+function bestVecDocuments<R extends VecDocRow>(db: Database, docRows: R[], distanceOf: (row: R) => number, limit: number): SearchResult[] {
   // Combine with distances and dedupe by filepath (keep best-scoring fragment per doc)
-  const seen = new Map<string, { row: typeof docRows[0]; bestDist: number }>();
+  const seen = new Map<string, { row: R; bestDist: number }>();
   for (const row of docRows) {
-    const distance = distanceMap.get(row.hash_seq) ?? 1;
+    const distance = distanceOf(row);
     const existing = seen.get(row.filepath);
     if (!existing || distance < existing.bestDist) {
       seen.set(row.filepath, { row, bestDist: distance });
@@ -4912,10 +4936,67 @@ export async function searchVec(db: Database, query: string, model: string, limi
   if (hasVecIncludeScope({ collectionId, collections, dateRange })) {
     return (await searchVecDetailed(db, query, model, limit, { collectionId, collections, dateRange, deadlineMs })).results;
   }
+  const postgres = vecPostgresSettings();
+  if (postgres) {
+    const embedded = await embedForVecSearch(db, query, model, deadlineMs);
+    if (!embedded) return [];
+    const hits = await nearestFromPostgres(embedded, fetchLimit * 3, postgres);
+    return uniquePhysicalResults(hits
+      ? hydrateNearest(db, hits, fetchLimit)
+      : hydrateVecResults(db, await scanVecMatch(db, query, embedded.embedding, fetchLimit, deadlineMs), fetchLimit), limit);
+  }
   const vecResults = await searchVecMatch(db, query, model, fetchLimit, deadlineMs);
   return uniquePhysicalResults(
     hydrateVecResults(db, vecResults, fetchLimit, collectionId, collections, dateRange), limit,
   );
+}
+
+type NearestHit = { collection: string; path: string; seq: number; distance: number };
+
+/** The nearest passages from Postgres (vn4rz.174), or null when it gave no answer: then SQLite scans. */
+async function nearestFromPostgres(embedded: { embedding: number[]; model: string }, passages: number, settings: VecSourceSettings): Promise<NearestHit[] | null> {
+  try {
+    const { nearestPassages } = await import("./pg/nearest.ts");
+    const hits = await timeVecSearch("pg_ms", () => nearestPassages(embedded.embedding, { model: embedded.model, passages, ...settings }));
+    reportVecSource("postgres");
+    return hits;
+  } catch (e) {
+    const reason = (e as { reason?: string } | null)?.reason ?? "query_failed";
+    console.error(`[clawmem] vectors from Postgres: ${reason}; SQLite scans instead`);
+    reportVecSource("postgres_fallback");
+    return null;
+  }
+}
+
+/**
+ * Postgres' passages looked up in this index, by collection and path: the two stores give the same text
+ * different checksums. Only what is active and open HERE comes back, whatever Postgres still holds.
+ */
+function hydrateNearest(db: Database, hits: NearestHit[], limit: number): SearchResult[] {
+  const closed = leaveOutSql("d.collection", leftOutOf(db));
+  const document = db.prepare(`
+    SELECT d.hash, d.title, d.modified_at
+    FROM documents d
+    WHERE d.collection = ? AND d.path = ? AND d.active = 1 AND d.invalidated_at IS NULL${closed.sql}
+  `);
+  const passage = db.prepare(`SELECT pos, fragment_type, fragment_label FROM content_vectors WHERE hash = ? AND seq = ?`);
+  const rows: (VecDocRow & { distance: number })[] = [];
+  for (const hit of hits) {
+    const doc = document.get(hit.collection, hit.path, ...closed.params) as Pick<VecDocRow, "hash" | "title" | "modified_at"> | null;
+    if (!doc) continue;
+    // Absent when the text was cut differently or has no vectors here: the snippet then starts at the top.
+    const at = passage.get(doc.hash, hit.seq) as Pick<VecDocRow, "pos" | "fragment_type" | "fragment_label"> | null;
+    rows.push({
+      ...doc,
+      pos: at?.pos ?? 0,
+      fragment_type: at?.fragment_type ?? null,
+      fragment_label: at?.fragment_label ?? null,
+      filepath: `clawmem://${hit.collection}/${hit.path}`,
+      display_path: `${hit.collection}/${hit.path}`,
+      distance: hit.distance,
+    });
+  }
+  return bestVecDocuments(db, rows, row => row.distance, limit);
 }
 
 // =============================================================================

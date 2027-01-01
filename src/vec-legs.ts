@@ -1,5 +1,6 @@
 import type { SearchResult, VecSearchDetailedResult } from "./store.ts";
 import type { VecScopeScanStats } from "./vec-scope-scan.ts";
+import type { VecSourceReport } from "./vec-source.ts";
 import { WorkerLoadGuard } from "./worker-load-guard.ts";
 
 export function vecLegParallelism(env: Record<string, string | undefined> = process.env): number {
@@ -85,6 +86,8 @@ export interface PlainLegOpts {
   leaveOut?: string[];
   requestId?: string;
   legIndex?: number;
+  /** Hears which source served the leg (vn4rz.174). A fallback is heard before its scan starts. */
+  onVecSource?: (report: VecSourceReport) => void;
 }
 
 /** A chunk-targeted scoped leg (vn4rz.100) run in a worker: legs sharing `scopeId` share one store.
@@ -136,6 +139,7 @@ export interface WorkerLegPool {
 
 interface Pending {
   id: number;
+  onVecSource?: (report: VecSourceReport) => void;
   resolve: (res: any) => void;
   reject: (err: Error) => void;
 }
@@ -149,6 +153,7 @@ interface WorkerSlot {
 }
 
 interface QueuedRequest {
+  onVecSource?: (report: VecSourceReport) => void;
   body: Record<string, unknown>;
   resolve: (res: any) => void;
   reject: (err: Error) => void;
@@ -192,6 +197,10 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       if (slot.guard.observe(msg)) return; // the loaded signal is never a reply
       const pending = slot.pending;
       if (!pending || pending.id !== msg.id) return;
+      if (msg.vecSource) {
+        pending.onVecSource?.(msg.vecSource); // a report, not the reply: the leg still runs
+        return;
+      }
       slot.pending = undefined;
       if (closed) return;
       idleSlots.push(slot);
@@ -235,18 +244,18 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       }
       const req = queue.shift()!;
       const id = nextId++;
-      slot.pending = { id, resolve: req.resolve, reject: req.reject };
+      slot.pending = { id, onVecSource: req.onVecSource, resolve: req.resolve, reject: req.reject };
       slot.worker.postMessage({ id, ...req.body });
     }
   };
 
-  const submit = <R>(body: Record<string, unknown>): Promise<R> =>
+  const submit = <R>(body: Record<string, unknown>, onVecSource?: Pending["onVecSource"]): Promise<R> =>
     new Promise<R>((resolve, reject) => {
       if (closed) {
         reject(new Error("Worker pool closed"));
         return;
       }
-      queue.push({ body, resolve, reject });
+      queue.push({ body, onVecSource, resolve, reject });
       dispatch();
     });
 
@@ -287,7 +296,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       requestId: o.requestId,
       legIndex: o.legIndex,
       queuedAt: o.requestId ? Date.now() : undefined,
-    });
+    }, o.onVecSource);
 
   const runLegScoped = (query: string, o: ScopedLegOpts): Promise<ScopedLegResult> =>
     submit<ScopedLegResult>({

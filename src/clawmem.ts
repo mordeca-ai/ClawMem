@@ -75,6 +75,7 @@ import { enrichResults, toRanked, fuseAndRerank, hasStrongFtsSignal, ftsBypassEn
 import { vecLegParallelism, runVecLegs, createWorkerLegPool, runVecLegsOverlapped, settlesImmediately } from "./vec-legs.ts";
 import { residentScopeCapBytes, scopedScanEnabled, vecScopeScanStats } from "./vec-scope-scan.ts";
 import { QueryTimer, queryTimingEnabled } from "./query-timing.ts";
+import { vecPostgresSettings, type VecSourceReport } from "./vec-source.ts";
 import { ftsVecOverlapEnabled, runVecStageWithDeadline, VecDeadlineLegs, vecDeadlineMs, type VecDegradedReason } from "./vec-deadline.ts";
 import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, queryBudgetTestGraceMs, submitWithBudget, withinBudget } from "./query-budget.ts";
 import { FtsLegs } from "./fts-legs.ts";
@@ -1913,6 +1914,16 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       deadline: Math.min(vecDeadlineOwn > 0 ? vecDeadlineOwn : Infinity, budgetRemaining),
     };
   };
+  // vn4rz.174: with Postgres as the source, every timing row says how many legs it served and how many
+  // fell back to the SQLite scan. Zero and zero: the stage ended before either was known.
+  const vecSources = { postgres: 0, postgres_fallback: 0 };
+  const vecFromPostgres = vecPostgresSettings() !== null;
+  const countVecSources = () => {
+    if (!vecFromPostgres) return;
+    timer.count("vec_pg", vecSources.postgres);
+    timer.count("vec_pg_fallback", vecSources.postgres_fallback);
+  };
+  countVecSources();
   const startDeadlineVecStage = (
     { deadline, budgetBinds }: ReturnType<typeof vecDeadlineNow>,
     expansionP: Promise<ExpandedQuery[]>,
@@ -1933,7 +1944,8 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       legsOf: vecLegsOf,
       legOn: pool => q => {
         const legOpts = { dbPath, model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols, leaveOut,
-          requestId: timer.requestId, legIndex: legIndex++ };
+          requestId: timer.requestId, legIndex: legIndex++,
+          onVecSource: (report: VecSourceReport) => { vecSources[report]++; countVecSources(); } };
         if (!scopeId) return pool.runLegOn(q, legOpts);
         // One at a time, so the query's legs land on one worker and read the scope once.
         const leg = scopedChain

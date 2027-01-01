@@ -14,6 +14,7 @@ import { resetVecScopeScanStats, vecScopeScanStats, type VecScopeScanStats } fro
 import { postWorkerLoaded } from "./worker-load-guard.ts";
 import { vecLegTestSeam } from "./vec-scan-test-seam.ts";
 import { queryTimingEnabled } from "./query-timing.ts";
+import { withVecSource } from "./vec-source.ts";
 
 declare var self: Worker;
 
@@ -121,7 +122,10 @@ self.onmessage = async (ev: MessageEvent) => {
     }
     const results = detailed
       ? await measure(() => st.searchVecDetailed(query, model, limit, { collections, dateRange, excludeCollections, leaveOut }))
-      : await measure(() => st.searchVec(query, model, limit, undefined, collections, undefined, undefined, leaveOut));
+      : await withVecSource(
+        vecSource => self.postMessage({ id, vecSource }),
+        () => measure(() => st.searchVec(query, model, limit, undefined, collections, undefined, undefined, leaveOut)),
+      );
     self.postMessage({ id, ok: true, results });
   } catch (e) {
     self.postMessage({
