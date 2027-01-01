@@ -55,6 +55,18 @@ describe("PostgresRest", () => {
     expect(rest.resting()).toBe(false);
   });
 
+  it("failures of searches already on their way do not lengthen the rest or count for the next", () => {
+    let t = 0;
+    const rest = new PostgresRest(() => t);
+    for (let i = 0; i < 3; i++) rest.hear("postgres_fallback");
+    t = 4_000;
+    for (let i = 0; i < 5; i++) rest.hear("postgres_fallback");
+    t = 60_000;
+    expect(rest.resting()).toBe(false);
+    for (let i = 0; i < 2; i++) rest.hear("postgres_fallback");
+    expect(rest.resting()).toBe(false);
+  });
+
   it("an answer in between starts the count again", () => {
     const rest = new PostgresRest(() => 0);
     for (const r of ["postgres_fallback", "postgres_fallback", "postgres", "postgres_fallback", "postgres_fallback"] as const) rest.hear(r);

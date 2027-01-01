@@ -11,9 +11,9 @@
  * Two questions, because documents and transcripts have an index each (migrations 012 and 016). Each
  * ORDER BY and its doc_tier predicate must match its index word for word, or the planner scans the table.
  *
- * AN INDEX WALK CAN MISS. It stops after 20,000 rows, and a passage can be walled off by hundreds of
- * near-identical ones, so it may return too little although more is there. An answer shorter than asked
- * is therefore asked again exactly, and the private database, where the wanted collection is a small
+ * AN INDEX WALK CAN MISS. It stops after 20,000 rows, and even without that limit it does not reach every
+ * row (11,856 of 12,000 in a trial), so it may return too little although more is there. An answer shorter
+ * than asked is therefore asked again exactly, and the private database, where the wanted collection is a small
  * part, is always asked exactly (20,465 passages on 2027-01-01: median 300 ms at load 70).
  *
  * Any failure throws. The caller falls back and says so; an empty answer always means "nothing near".
@@ -211,7 +211,8 @@ export async function nearestPassages(embedding: ArrayLike<number>, opts: Neares
     return (await Promise.race([asked, late])).flat().sort((a, b) =>
       a.distance - b.distance || (a.path < b.path ? -1 : a.path > b.path ? 1 : a.seq - b.seq));
   } catch (e) {
-    throw failureOf(e);
+    // A connection cut at the deadline reports itself as broken; the reason is the time.
+    throw performance.now() >= deadline ? new NearestUnavailableError("timeout") : failureOf(e);
   } finally {
     clearTimeout(timer);
   }

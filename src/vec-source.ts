@@ -32,7 +32,8 @@ export class PostgresRest {
   }
 
   hear(report: VecSourceReport): void {
-    if (report === "postgres_skipped") return;
+    // What was asked before the rest began may still fail during it: that does not lengthen it.
+    if (report === "postgres_skipped" || this.resting()) return;
     this.failures = report === "postgres" ? 0 : this.failures + 1;
     if (this.failures < VEC_PG_REST_AFTER_FAILURES) return;
     this.failures = 0;

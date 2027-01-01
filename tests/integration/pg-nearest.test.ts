@@ -258,7 +258,7 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     }
   }
 
-  // An index walk may miss a passage that is there, by chance and not to be staged: so what is tested
+  // An index walk may miss a passage that is there, which cannot be staged on a small table: so what is tested
   // is the question, not a miss.
   it("asks the private database exactly, and finds the one wanted among hundreds of nearer others", async () => {
     const r = await asked(1, ["monchujo"]);
@@ -271,6 +271,24 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     expect((await asked(1, [])).open).toEqual(["documents by index", "transcripts by index"]);
     // Five active documents and one active transcript: three are enough documents, not enough transcripts.
     expect((await asked(3, [])).open).toEqual(["documents by index", "transcripts by index", "transcripts exactly"]);
+  });
+
+  it("keeps its connection when the deadline of an answered question passes", async () => {
+    const p = await proxy(() => "pass");
+    process.env.CLAWMEM_PG_URL = p.url;
+    try {
+      const ask = (budgetMs: number) => nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 1, budgetMs, connectMs: 60_000, privateCollections: [] });
+      await ask(60_000); // connects
+      let budget = 500;
+      while (!(await ask(budget).then(() => true, () => false))) budget *= 2; // a slow host needs longer
+      const before = p.connections();
+      await Bun.sleep(budget + 200);
+      await ask(60_000);
+      expect(p.connections()).toBe(before);
+    } finally {
+      await closeNearestPools();
+      p.close();
+    }
   });
 
   describe("falls back to the scan, and says so", () => {
