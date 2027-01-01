@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildNearestQuery, nearestEfSearch } from "../../src/pg/nearest.ts";
-import { VEC_PG_BUDGET_DEFAULT_MS, VEC_PG_CONNECT_DEFAULT_MS, vecPostgresSettings } from "../../src/vec-source.ts";
+import { PostgresRest, VEC_PG_BUDGET_DEFAULT_MS, VEC_PG_CONNECT_DEFAULT_MS, vecPostgresSettings } from "../../src/vec-source.ts";
 
 describe("vecPostgresSettings (vn4rz.174)", () => {
   it("is off unless the source is exactly postgres", () => {
@@ -33,4 +33,29 @@ describe("buildNearestQuery", () => {
 
 it("nearestEfSearch stays in pgvector's range", () => {
   expect([1, 180, 5000].map(nearestEfSearch)).toEqual([100, 180, 1000]);
+});
+
+describe("PostgresRest", () => {
+  it("rests a minute after three failures in a row, then allows three more", () => {
+    let t = 0;
+    const rest = new PostgresRest(() => t);
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i < 3; i++) {
+        expect(rest.resting()).toBe(false);
+        rest.hear("postgres_fallback");
+      }
+      expect(rest.resting()).toBe(true);
+      t += 59_999;
+      rest.hear("postgres_skipped"); // a skipped search is no failure and does not lengthen the rest
+      expect(rest.resting()).toBe(true);
+      t += 1;
+    }
+    expect(rest.resting()).toBe(false);
+  });
+
+  it("an answer in between starts the count again", () => {
+    const rest = new PostgresRest(() => 0);
+    for (const r of ["postgres_fallback", "postgres_fallback", "postgres", "postgres_fallback", "postgres_fallback"] as const) rest.hear(r);
+    expect(rest.resting()).toBe(false);
+  });
 });

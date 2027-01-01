@@ -26,7 +26,7 @@ export interface NearestPassage {
 }
 
 /** Why Postgres gave no answer. Fixed words: they reach logs and counters, a message could carry text. */
-export type NearestFailure = "timeout" | "unreachable" | "model_mismatch" | "empty_store" | "not_configured" | "query_failed";
+export type NearestFailure = "timeout" | "no_time" | "unreachable" | "model_mismatch" | "empty_store" | "not_configured" | "query_failed";
 
 export class NearestUnavailableError extends Error {
   constructor(readonly reason: NearestFailure) {
@@ -55,7 +55,11 @@ export interface NearestOpts {
  * ORDER BY is the vector index, read in order until the LIMIT, whatever the planner's estimates say.
  */
 export const NEAREST_PLANNER_SETTINGS =
-  "SET LOCAL enable_sort = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL hnsw.iterative_scan = strict_order";
+  "SET LOCAL enable_sort = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL hnsw.iterative_scan = strict_order; " +
+  // The walk ends at the LIMIT, at the end of the index or at the statement's timeout, never quietly at
+  // pgvector's default of 20,000 rows or at work_mem: a collection that is a small part of its index
+  // would come back empty and look searched.
+  "SET LOCAL hnsw.max_scan_tuples = 2147483647; SET LOCAL hnsw.scan_mem_multiplier = 1000";
 
 /** One tier's question, its rows in no order. `$1` the prompt's vector, `$2` the number of passages, `$3` the collections, if limited. */
 export function buildNearestQuery(tier: NearestTier, dim: number, limited: boolean): string {
@@ -125,6 +129,11 @@ function failureOf(e: unknown): NearestUnavailableError {
   return new NearestUnavailableError("query_failed");
 }
 
+/** Cut a connection whose answer nobody waits for any more; its question then fails and gives it back. */
+function cut(c: pg.PoolClient): void {
+  (c as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
+}
+
 async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadline: number, collections: string[] | null): Promise<NearestPassage[]> {
   const left = () => {
     const ms = Math.floor(deadline - performance.now());
@@ -135,6 +144,12 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
     throw new NearestUnavailableError("unreachable");
   });
   let broken = true;
+  // A connection in use has no error listener of the pool: without one, a dropped socket ends the process.
+  // The question that was running on it is rejected by itself.
+  const dropped = () => {};
+  c.on("error", dropped);
+  // The server's own timeout ends a slow question, but not one whose answer never arrives.
+  const silent = setTimeout(cut, Math.max(0, deadline - performance.now()), c);
   try {
     const schema = pgSchema();
     await c.query(`BEGIN READ ONLY;
@@ -160,7 +175,10 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
     broken = false;
     return hits;
   } finally {
-    // After a failure the connection is thrown away: its transaction may still be open.
+    clearTimeout(silent);
+    // After a failure the connection is thrown away: its transaction may still be open. It keeps its
+    // listener, because it may still report its own end.
+    if (!broken) c.off("error", dropped);
     c.release(broken);
   }
 }

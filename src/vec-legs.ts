@@ -88,6 +88,8 @@ export interface PlainLegOpts {
   legIndex?: number;
   /** Hears which source served the leg (vn4rz.174). A fallback is heard before its scan starts. */
   onVecSource?: (report: VecSourceReport) => void;
+  /** Postgres rests after an outage: this leg scans SQLite at once. */
+  skipPostgres?: boolean;
 }
 
 /** A chunk-targeted scoped leg (vn4rz.100) run in a worker: legs sharing `scopeId` share one store.
@@ -295,6 +297,7 @@ export function createWorkerLegPool(size: number, opts: WorkerLegPoolOpts): Work
       leaveOut: o.leaveOut,
       requestId: o.requestId,
       legIndex: o.legIndex,
+      skipPostgres: o.skipPostgres,
       queuedAt: o.requestId ? Date.now() : undefined,
     }, o.onVecSource);
 

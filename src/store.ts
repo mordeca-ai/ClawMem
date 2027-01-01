@@ -64,7 +64,7 @@ import {
 import { parseLegacyEdgeWitness } from "./causal-reader.ts";
 import { queryExpansionDisabled, uniquePhysicalResults } from "./search-utils.ts";
 import { vecScanTestSeam } from "./vec-scan-test-seam.ts";
-import { reportVecSource, vecPostgresSettings, type VecSourceSettings } from "./vec-source.ts";
+import { postgresSkipped, VEC_PG_MIN_BUDGET_MS, reportVecSource, vecPostgresSettings, type VecSourceSettings } from "./vec-source.ts";
 import {
   canonicalVecTableDim,
   clearResidentScopes,
@@ -4940,7 +4940,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
   if (postgres) {
     const embedded = await embedForVecSearch(db, query, model, deadlineMs);
     if (!embedded) return [];
-    const hits = await nearestFromPostgres(embedded, fetchLimit * 3, postgres);
+    const hits = await nearestFromPostgres(embedded, fetchLimit * 3, postgres, deadlineMs);
     return uniquePhysicalResults(hits
       ? hydrateNearest(db, hits, fetchLimit)
       : hydrateVecResults(db, await scanVecMatch(db, query, embedded.embedding, fetchLimit, deadlineMs), fetchLimit), limit);
@@ -4954,10 +4954,18 @@ export async function searchVec(db: Database, query: string, model: string, limi
 type NearestHit = { collection: string; path: string; seq: number; distance: number };
 
 /** The nearest passages from Postgres (vn4rz.174), or null when it gave no answer: then SQLite scans. */
-async function nearestFromPostgres(embedded: { embedding: number[]; model: string }, passages: number, settings: VecSourceSettings): Promise<NearestHit[] | null> {
+async function nearestFromPostgres(embedded: { embedding: number[]; model: string }, passages: number, settings: VecSourceSettings, deadlineMs?: number): Promise<NearestHit[] | null> {
+  if (postgresSkipped()) {
+    reportVecSource("postgres_skipped");
+    return null;
+  }
+  // A caller's own deadline (the Stop hook has one) leaves Postgres at most half of what remains, so that
+  // the scan still gets its turn.
+  const budgetMs = Math.min(settings.budgetMs, deadlineMs === undefined ? Infinity : Math.floor((deadlineMs - Date.now()) / 2));
   try {
+    if (budgetMs < VEC_PG_MIN_BUDGET_MS) throw Object.assign(new Error("no time for Postgres"), { reason: "no_time" });
     const { nearestPassages } = await import("./pg/nearest.ts");
-    const hits = await timeVecSearch("pg_ms", () => nearestPassages(embedded.embedding, { model: embedded.model, passages, ...settings }));
+    const hits = await timeVecSearch("pg_ms", () => nearestPassages(embedded.embedding, { model: embedded.model, passages, ...settings, budgetMs }));
     reportVecSource("postgres");
     return hits;
   } catch (e) {

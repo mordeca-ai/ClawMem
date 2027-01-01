@@ -75,7 +75,7 @@ import { enrichResults, toRanked, fuseAndRerank, hasStrongFtsSignal, ftsBypassEn
 import { vecLegParallelism, runVecLegs, createWorkerLegPool, runVecLegsOverlapped, settlesImmediately } from "./vec-legs.ts";
 import { residentScopeCapBytes, scopedScanEnabled, vecScopeScanStats } from "./vec-scope-scan.ts";
 import { QueryTimer, queryTimingEnabled } from "./query-timing.ts";
-import { vecPostgresSettings, type VecSourceReport } from "./vec-source.ts";
+import { PostgresRest, vecPostgresSettings, type VecSourceReport } from "./vec-source.ts";
 import { ftsVecOverlapEnabled, runVecStageWithDeadline, VecDeadlineLegs, vecDeadlineMs, type VecDegradedReason } from "./vec-deadline.ts";
 import { QUERY_BUDGET_CACHE_WRITE_BUSY_MS, QUERY_BUDGET_REASON, QueryBudget, QueryBudgetExpired, queryBudgetMs, queryBudgetTestDisposeStall, queryBudgetTestCacheWriteStall, queryBudgetTestGraceMs, submitWithBudget, withinBudget } from "./query-budget.ts";
 import { FtsLegs } from "./fts-legs.ts";
@@ -1815,6 +1815,9 @@ type QueryOutcome = {
  * `budget` is the whole-request budget (vn4rz.134), set only by `clawmem serve` when
  * CLAWMEM_QUERY_BUDGET_MS is on; without it every branch below is the one that ran before.
  */
+/** One for the process, so `serve` remembers an outage from one request to the next (vn4rz.174). */
+const postgresRest = new PostgresRest();
+
 async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOutcome, budget?: QueryBudget, arrivedAt?: number): Promise<QueryJsonHit[]> {
   const { values, positionals } = parseArgs({
     args,
@@ -1914,21 +1917,23 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       deadline: Math.min(vecDeadlineOwn > 0 ? vecDeadlineOwn : Infinity, budgetRemaining),
     };
   };
-  // vn4rz.174: with Postgres as the source, every timing row says how many legs it served and how many
-  // fell back to the SQLite scan. Zero and zero: the stage ended before either was known.
-  const vecSources = { postgres: 0, postgres_fallback: 0 };
+  // vn4rz.174: with Postgres as the source, the row of a search under the vector deadline says how many legs it served and how many
+  // fell back to the SQLite scan, after asking or because Postgres rests. All zero: the stage ended
+  // before any was known.
+  const vecSources = { postgres: 0, postgres_fallback: 0, postgres_skipped: 0 };
   const vecFromPostgres = vecPostgresSettings() !== null;
   const countVecSources = () => {
     if (!vecFromPostgres) return;
     timer.count("vec_pg", vecSources.postgres);
     timer.count("vec_pg_fallback", vecSources.postgres_fallback);
+    timer.count("vec_pg_skipped", vecSources.postgres_skipped);
   };
-  countVecSources();
   const startDeadlineVecStage = (
     { deadline, budgetBinds }: ReturnType<typeof vecDeadlineNow>,
     expansionP: Promise<ExpandedQuery[]>,
     warmExpansionLegs: boolean,
   ) => (async () => {
+    countVecSources();
     // vn4rz.131: the deadline owns the whole stage. Every leg runs in a worker, scoped ones too,
     // and nothing here falls back to the in-process leg. See src/vec-deadline.ts.
     const scopeId = vecScope && scopedScanEnabled() ? crypto.randomUUID() : undefined;
@@ -1945,7 +1950,8 @@ async function cmdQuery(args: string[], emit: boolean = true, outcome?: QueryOut
       legOn: pool => q => {
         const legOpts = { dbPath, model: DEFAULT_EMBED_MODEL, limit: POOL, collections: scopeCols, leaveOut,
           requestId: timer.requestId, legIndex: legIndex++,
-          onVecSource: (report: VecSourceReport) => { vecSources[report]++; countVecSources(); } };
+          skipPostgres: vecFromPostgres && postgresRest.resting(),
+          onVecSource: (report: VecSourceReport) => { vecSources[report]++; countVecSources(); postgresRest.hear(report); } };
         if (!scopeId) return pool.runLegOn(q, legOpts);
         // One at a time, so the query's legs land on one worker and read the scope once.
         const leg = scopedChain

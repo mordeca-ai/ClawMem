@@ -11,8 +11,35 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
-/** What served one leg: Postgres, or SQLite after Postgres gave no answer. */
-export type VecSourceReport = "postgres" | "postgres_fallback";
+/** What served one leg: Postgres, SQLite after Postgres gave no answer, or SQLite because Postgres rests. */
+export type VecSourceReport = "postgres" | "postgres_fallback" | "postgres_skipped";
+
+export const VEC_PG_REST_AFTER_FAILURES = 3;
+export const VEC_PG_REST_MS = 60_000;
+
+/**
+ * An outage must not cost every search its wait for a connection. After three failures in a row Postgres
+ * is left alone for a minute, then it gets three more tries. Kept by the process that serves the searches:
+ * a leg worker is thrown away when a deadline ends its scan, and would forget.
+ */
+export class PostgresRest {
+  private failures = 0;
+  private until = -Infinity;
+  constructor(private readonly now: () => number = () => performance.now()) {}
+
+  resting(): boolean {
+    return this.now() < this.until;
+  }
+
+  hear(report: VecSourceReport): void {
+    if (report === "postgres_skipped") return;
+    this.failures = report === "postgres" ? 0 : this.failures + 1;
+    if (this.failures < VEC_PG_REST_AFTER_FAILURES) return;
+    this.failures = 0;
+    this.until = this.now() + VEC_PG_REST_MS;
+    console.error(`[clawmem] vectors from Postgres: ${VEC_PG_REST_AFTER_FAILURES} failures in a row, SQLite scans for ${VEC_PG_REST_MS / 1000} s`);
+  }
+}
 
 export interface VecSourceSettings {
   budgetMs: number;
@@ -22,6 +49,8 @@ export interface VecSourceSettings {
 
 export const VEC_PG_BUDGET_DEFAULT_MS = 800;
 export const VEC_PG_CONNECT_DEFAULT_MS = 400;
+/** With less time than this Postgres is not asked at all. */
+export const VEC_PG_MIN_BUDGET_MS = 25;
 
 const positiveMs = (raw: string | undefined, fallback: number): number =>
   /^[1-9]\d{0,5}$/.test(raw?.trim() ?? "") ? Number(raw) : fallback;
@@ -43,13 +72,17 @@ export function vecPostgresSettings(env: Record<string, string | undefined> = pr
   return { budgetMs, connectMs, privateCollections };
 }
 
-const observers = new AsyncLocalStorage<(report: VecSourceReport) => void>();
+const context = new AsyncLocalStorage<{ observer: (report: VecSourceReport) => void; skipPostgres: boolean }>();
 
-/** Run `run`, hearing which source served each search inside it. */
-export function withVecSource<T>(observer: (report: VecSourceReport) => void, run: () => Promise<T>): Promise<T> {
-  return observers.run(observer, run);
+/** Run `run`, hearing which source served each search inside it. `skipPostgres`: it rests, do not ask. */
+export function withVecSource<T>(observer: (report: VecSourceReport) => void, run: () => Promise<T>, skipPostgres = false): Promise<T> {
+  return context.run({ observer, skipPostgres }, run);
 }
 
 export function reportVecSource(report: VecSourceReport): void {
-  observers.getStore()?.(report);
+  context.getStore()?.observer(report);
+}
+
+export function postgresSkipped(): boolean {
+  return context.getStore()?.skipPostgres ?? false;
 }

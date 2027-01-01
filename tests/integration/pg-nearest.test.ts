@@ -11,11 +11,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import pg from "pg";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPgTestSchema, quoteIdent, PG_TEST_SETUP_TIMEOUT_MS, type PgTestSchema } from "./pg-test-schema.ts";
 import { fakeEmbedVector, startFakeEmbedServer, type FakeEmbedServer } from "../helpers/fake-embed-server.ts";
+import { servePort } from "../helpers/serve-port.ts";
 import { toVectorLiteral } from "../../src/pg/client.ts";
 import { setPgSchema } from "../../src/pg/config.ts";
 import { buildNearestQuery, closeNearestPools, NEAREST_PLANNER_SETTINGS, nearestPassages } from "../../src/pg/nearest.ts";
@@ -39,18 +40,19 @@ const Q = "orbital ferry schedule";
 const NOWHERE = "postgres://x:y@127.0.0.1:1/clawmem_itest_none";
 const REPO = new URL("../..", import.meta.url).pathname;
 
-type Fixture = { collection: string; path: string; body: string; sqlite: "active" | "archived" | "absent"; open?: "active" | "archived"; private?: "active" };
+type Fixture = { collection: string; path: string; body: string; sqlite: "active" | "archived" | "invalidated" | "absent"; open?: "active" | "archived"; private?: "active" };
 const DOCS: Fixture[] = [
   { collection: "notes", path: "ferry.md", body: "orbital ferry schedule for the week", sqlite: "active", open: "active" },
   { collection: "notes", path: "dock.md", body: "docking bay rota and ferry crews", sqlite: "active", open: "active" },
   { collection: "notes", path: "gone.md", body: "orbital ferry schedule retired note", sqlite: "archived", open: "active" },
+  { collection: "notes", path: "wrong.md", body: "orbital ferry schedule proven wrong", sqlite: "invalidated", open: "active" },
   { collection: "notes", path: "never-here.md", body: "orbital ferry schedule elsewhere", sqlite: "absent", open: "active" },
   { collection: "monchujo", path: "records/one.md", body: "orbital ferry schedule asked in a session", sqlite: "active", open: "active" },
   { collection: "monchujo", path: "records/old.md", body: "orbital ferry schedule old session", sqlite: "active", open: "archived" },
   { collection: "monchujo", path: "records/private.md", body: "orbital ferry schedule private session", sqlite: "active", private: "active" },
   { collection: "persona", path: "diary.md", body: "orbital ferry schedule persona diary", sqlite: "active", private: "active" },
 ];
-const ARCHIVED_OR_ABSENT = ["notes/gone.md", "notes/never-here.md"];
+const ARCHIVED_OR_ABSENT = ["notes/gone.md", "notes/wrong.md", "notes/never-here.md"];
 
 const inPostgres = (f: Fixture) => `---\ntitle: ${f.path}\n---\n${f.body}`;
 
@@ -68,6 +70,12 @@ async function seedPg(c: pg.PoolClient, which: "open" | "private"): Promise<void
     await c.query("INSERT INTO content_vectors (hash, seq, model, embedding) VALUES ($1, 0, $2, $3::vector)",
       [hash, MODEL, toVectorLiteral(fakeEmbedVector(f.body, DIM))]);
   }
+  if (which === "open") return;
+  // 600 passages of a persona, all nearer to the prompt than the one private transcript
+  await c.query("INSERT INTO content (hash, doc) SELECT 'near-' || i, 'x' FROM generate_series(1, 600) i");
+  await c.query("INSERT INTO origin_documents (collection, path, title, hash) SELECT 'persona', 'near-' || i, 't', 'near-' || i FROM generate_series(1, 600) i");
+  await c.query(`INSERT INTO content_vectors (hash, model, embedding)
+    SELECT 'near-' || i, $2, ARRAY(SELECT x + (random() - 0.5) * 0.001 + 0 * i FROM unnest($1::float8[]) x)::vector FROM generate_series(1, 600) i`, [fakeEmbedVector(Q, DIM), MODEL]);
 }
 
 d("meaning search from Postgres (vn4rz.174)", () => {
@@ -102,6 +110,7 @@ d("meaning search from Postgres (vn4rz.174)", () => {
       store.insertContent(hash, f.body, now);
       store.insertDocument(f.collection, f.path, f.path, hash, now, now);
       if (f.sqlite === "archived") store.db.prepare("UPDATE documents SET active = 0 WHERE path = ?").run(f.path);
+      else if (f.sqlite === "invalidated") store.db.prepare("UPDATE documents SET invalidated_at = ? WHERE path = ?").run(now, f.path);
       else store.insertEmbedding(hash, 0, 0, new Float32Array(fakeEmbedVector(f.body, DIM)), MODEL, now, "full", undefined, `${f.collection}/${f.path}`);
     }
   }, PG_TEST_SETUP_TIMEOUT_MS);
@@ -155,7 +164,7 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     postgres.results.forEach((r, i) => expect(r.score).toBeCloseTo(same[i]!.score, 3));
   });
 
-  it("never brings back what is archived or absent here, though Postgres still has it", async () => {
+  it("never brings back what is archived, invalidated or absent here, though Postgres still has it", async () => {
     const asked = await nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 60, budgetMs: 60_000, connectMs: 60_000, privateCollections: [] });
     expect(asked.map(h => `${h.collection}/${h.path}`)).toEqual(expect.arrayContaining(ARCHIVED_OR_ABSENT));
     const { results } = await search("postgres");
@@ -184,7 +193,122 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     }
   });
 
+  it("leaves out a collection that is closed while the question is on its way", async () => {
+    const locker = await open.pool.connect();
+    try {
+      await locker.query(`BEGIN; LOCK TABLE ${quoteIdent(open.schema)}.origin_documents IN ACCESS EXCLUSIVE MODE`);
+      const asked = search("postgres");
+      while ((await open.pool.query("SELECT 1 FROM pg_stat_activity WHERE application_name = 'clawmem-nearest-sfw' AND wait_event_type = 'Lock' AND datname = current_database()")).rowCount === 0) await Bun.sleep(20);
+      markClosed(store.db, "monchujo");
+      await locker.query("ROLLBACK");
+      const { results } = await asked;
+      expect(reports).toEqual(["postgres"]);
+      expect(paths(results)).toContain("notes/ferry.md");
+      expect(paths(results).filter(x => x.startsWith("monchujo/"))).toEqual([]);
+    } finally {
+      await locker.query("ROLLBACK");
+      locker.release();
+      markOpen(store.db, "monchujo");
+    }
+  });
+
+  it("finds a collection that is a small part of its index, behind hundreds of nearer passages of others", async () => {
+    const c = await secret.pool.connect();
+    const db2 = (await c.query<{ d: string }>("SELECT current_database() AS d")).rows[0]!.d;
+    try {
+      // pgvector's own limit made small instead of a table of more than 20,000 rows.
+      await c.query(`ALTER DATABASE ${quoteIdent(db2)} SET hnsw.max_scan_tuples = 50`);
+      const hits = await nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 10, budgetMs: 60_000, connectMs: 60_000, privateCollections: ["monchujo"] });
+      expect(hits.map(h => h.path)).toContain("records/private.md");
+      expect(hits.filter(h => h.collection === "persona")).toEqual([]);
+    } finally {
+      await c.query(`ALTER DATABASE ${quoteIdent(db2)} RESET hnsw.max_scan_tuples`);
+      c.release();
+    }
+  });
+
   describe("falls back to the scan, and says so", () => {
+    /** Stands before the real Postgres. Once it sees the question for the nearest passages it does as told. */
+    async function proxy(onQuestion: () => "pass" | "drop" | "silence"): Promise<{ url: string; connections: () => number; close: () => void }> {
+      const target = new URL(OPEN!);
+      const sockets = new Set<Socket>();
+      let n = 0;
+      const server = createServer(client => {
+        n++;
+        const up = connect(Number(target.port), target.hostname);
+        let quiet = false;
+        for (const s of [client, up]) { sockets.add(s); s.on("error", () => {}); s.on("close", () => { client.destroy(); up.destroy(); }); }
+        client.on("data", b => {
+          const act = b.includes("near AS MATERIALIZED") ? onQuestion() : "pass";
+          if (act === "drop") client.destroy();
+          else if (act === "silence") quiet = true;
+          if (act === "pass" && !quiet) up.write(b);
+        });
+        up.on("data", b => { if (!quiet) client.write(b); });
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const url = new URL(OPEN!);
+      url.hostname = "127.0.0.1";
+      url.port = String((server.address() as AddressInfo).port);
+      return { url: url.href, connections: () => n, close: () => { server.close(); for (const s of sockets) s.destroy(); } };
+    }
+
+    it("when the connection drops in mid-question", async () => {
+      const p = await proxy(() => "drop");
+      process.env.CLAWMEM_PG_URL = p.url;
+      try {
+        await expectFallback();
+        const row = await timingRow({ CLAWMEM_VEC_SOURCE: "postgres" }); // in a worker of its own process
+        expect([row.vec_pg, row.vec_pg_fallback, row.vec_leg_failed]).toEqual([0, 1, 0]);
+      } finally {
+        p.close();
+      }
+    });
+
+    it("when questions are never answered, and the connections they held come back", async () => {
+      let asked = 0;
+      const p = await proxy(() => (++asked <= 2 ? "silence" : "pass"));
+      process.env.CLAWMEM_PG_URL = p.url;
+      try {
+        process.env.CLAWMEM_VEC_PG_BUDGET_MS = "1500";
+        while (asked < 2) await expectFallback(); // two is all the pool holds
+        process.env.CLAWMEM_VEC_PG_BUDGET_MS = "60000";
+        expect((await search("postgres")).scanned).toBe(0);
+        expect(reports).toEqual(["postgres"]);
+      } finally {
+        p.close();
+      }
+    });
+
+    it("and leaves the scan its share of a caller's own deadline", async () => {
+      const locker = await open.pool.connect();
+      try {
+        await locker.query(`BEGIN; LOCK TABLE ${quoteIdent(open.schema)}.origin_documents IN ACCESS EXCLUSIVE MODE`);
+        process.env.CLAWMEM_VEC_SOURCE = "postgres"; // budget: a minute, as everywhere here
+        reports.length = 0;
+        const results = await withVecSource(r => reports.push(r), () => store.searchVec(Q, MODEL, 10, undefined, undefined, undefined, Date.now() + 20_000));
+        expect(reports).toEqual(["postgres_fallback"]);
+        expect(paths(results)).toContain("notes/ferry.md");
+      } finally {
+        await locker.query("ROLLBACK");
+        locker.release();
+      }
+    });
+
+    it("with one line of fixed words: no address, no password, no error text", async () => {
+      const said: string[] = [];
+      const real = console.error;
+      console.error = (...a: unknown[]) => { said.push(a.join(" ")); };
+      process.env.CLAWMEM_PG_URL = NOWHERE;
+      process.env.CLAWMEM_VEC_PG_CONNECT_MS = "200";
+      try {
+        await search("postgres");
+      } finally {
+        console.error = real;
+      }
+      expect(said).toEqual(["[clawmem] vectors from Postgres: unreachable; SQLite scans instead"]);
+    });
+
     async function expectFallback(): Promise<void> {
       const sqlite = await search();
       const seen = embed.seen.length;
@@ -272,6 +396,25 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     const said = JSON.parse(out);
     expect(said.heard).toEqual(["postgres_fallback"]);
     expect(said.early).toBeGreaterThan(1000);
+  });
+
+  it("serve skips Postgres after three failures, across requests, and counts each", async () => {
+    const env = { ...process.env, INDEX_PATH: db, CLAWMEM_QUERY_TIMING: "1", CLAWMEM_QUERY_VEC_DEADLINE_MS: "60000", CLAWMEM_QUERY_EXPAND: "off",
+      CLAWMEM_RERANK_URL: embed.url, CLAWMEM_VEC_SOURCE: "postgres", CLAWMEM_PG_URL: NOWHERE, CLAWMEM_VEC_PG_CONNECT_MS: "200" };
+    const p = Bun.spawn([process.execPath, join(REPO, "src/clawmem.ts"), "serve", "--host", "127.0.0.1", "--port", "0"], { env, stdout: "pipe", stderr: "pipe" });
+    const err = new Response(p.stderr).text();
+    try {
+      const port = await servePort(p, err);
+      for (let i = 0; i < 5; i++) {
+        const r = await fetch(`http://127.0.0.1:${port}/query`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: Q }) });
+        expect(r.status).toBe(200);
+        expect(JSON.stringify(await r.json())).toContain("ferry.md");
+      }
+    } finally {
+      p.kill();
+    }
+    const rows = (await err).split("\n").filter(l => l.startsWith("[query-timing] ")).map(l => JSON.parse(l.slice(15)).counts);
+    expect(rows.map(c => [c.vec_pg, c.vec_pg_fallback, c.vec_pg_skipped])).toEqual([[0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1], [0, 0, 1]]);
   });
 
   async function timingRow(extra: Record<string, string>): Promise<Record<string, number>> {

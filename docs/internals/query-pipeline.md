@@ -142,8 +142,9 @@ The original query's vector leg does not depend on FTS: FTS only decides whether
 
 - It needs the connection of `CLAWMEM_PG_URL` and migration 016, the index over transcript vectors.
 - `CLAWMEM_VEC_PG_BUDGET_MS` (default 800) bounds the question, and `CLAWMEM_VEC_PG_CONNECT_MS` (default 400) a new connection inside it. After that, SQLite scans with the time that is left. The prompt is not embedded again.
-- `CLAWMEM_VEC_PG_PRIVATE_COLLECTIONS=a,b` also reads those collections from the private database (`CLAWMEM_PG_NSFW_URL`). If one of the databases does not answer, the whole search falls back.
-- A fallback prints one line with its reason. Under the vector deadline every `[query-timing]` row carries `vec_pg` and `vec_pg_fallback`, the legs served by each. The fallback is counted before its scan starts, so a deadline cannot hide it. `[vec-leg-timing]` rows carry `pg_ms`.
+- `CLAWMEM_VEC_PG_PRIVATE_COLLECTIONS=a,b` also reads the transcripts of those collections from the private database (`CLAWMEM_PG_NSFW_URL`). A private collection of ordinary documents is not found this way. If one of the databases does not answer, the whole search falls back.
+- A fallback prints one line with its reason. Under the vector deadline every `[query-timing]` row carries `vec_pg` and `vec_pg_fallback`, the legs served by each, and `vec_pg_skipped`. The fallback is counted before its scan starts, so a deadline cannot hide it.
+- After three failures in a row Postgres is not asked for one minute, so an outage does not cost every search its wait. Those searches scan SQLite at once and count as `vec_pg_skipped`; one line says when such a minute begins. `[vec-leg-timing]` rows carry `pg_ms`.
 
 - The vector deadline is `min(CLAWMEM_QUERY_VEC_DEADLINE_MS, what the budget has left)` read when the stage starts, which is now before FTS, so the deadline also covers the wait for FTS and the expansion that follows it.
 - Expansion still waits for FTS. `expandQuery` starts only when FTS reports no strong signal and the budget is not spent, so the strong-signal bypass still saves the LLM call. The expansion vector legs join the stage once the expansion lands (the lex legs still run after it, as before); a strong or spent FTS gives the stage no expansion. Workers for the expansion legs are not pre-warmed on this path, since FTS has not yet said whether there will be any.

@@ -95,7 +95,7 @@ async function runScopedLeg(
 
 self.onmessage = async (ev: MessageEvent) => {
   const { id, dbPath, model, query, limit, collections, detailed, dateRange, excludeCollections, warm, scopeId, mmapBytes,
-    requestId, legIndex, queuedAt, leaveOut } = ev.data;
+    requestId, legIndex, queuedAt, leaveOut, skipPostgres } = ev.data;
   if (ev.data.releaseScoped) {
     releaseScoped();
     return;
@@ -125,6 +125,7 @@ self.onmessage = async (ev: MessageEvent) => {
       : await withVecSource(
         vecSource => self.postMessage({ id, vecSource }),
         () => measure(() => st.searchVec(query, model, limit, undefined, collections, undefined, undefined, leaveOut)),
+        skipPostgres,
       );
     self.postMessage({ id, ok: true, results });
   } catch (e) {
