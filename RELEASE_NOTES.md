@@ -4,6 +4,13 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.103 — Postgres commands print no names of private sessions
+
+- The Postgres commands (`pg reindex`, `pg origin` and the rest) no longer print file names, session names or quoted headers while they work on a collection that can hold private sessions. Progress, warnings, summaries and errors all pass one gate. Numbers stay as they were, and so do the lines that tools/clawmem-pg-reindex reads. (4k2sd.10)
+- To find a broken file, set `CLAWMEM_OPEN_COLLECTIONS=<name>`: the names are shown again for that collection. (4k2sd.10)
+
+---
+
 ## v0.36.102 — dependency findings closed, and a collection can be closed
 
 `clawmem collection close <name>` closes a collection: searches leave it out, and naming it is refused (exit 3, or `403` from `clawmem serve`). `clawmem collection open <name>` takes that back. A caller with a gate of its own opens it for its own process with `CLAWMEM_OPEN_COLLECTIONS=<name>`. The marker is a row in the index and is read on every search, so nothing has to restart, but a server from before this version never learns of it: restart those first. Commands and routes that print stored text by another way refuse while anything is closed, and so does every MCP tool. With nothing closed, the output is the same as before. See [closed collections](docs/reference/cli.md#closed-collections).
