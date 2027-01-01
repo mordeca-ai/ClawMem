@@ -218,7 +218,8 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     it("when only the private database is out of reach", async () => {
       process.env.CLAWMEM_VEC_PG_PRIVATE_COLLECTIONS = "monchujo";
       process.env.CLAWMEM_PG_NSFW_URL = NOWHERE;
-      process.env.CLAWMEM_VEC_PG_BUDGET_MS = "2000"; // one bound for both: the open one may be slow, the answer is the same
+      await nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 1, budgetMs: 60_000, connectMs: 60_000, privateCollections: [] });
+      process.env.CLAWMEM_VEC_PG_CONNECT_MS = "200"; // the open database has its connection: this bounds the private one alone
       await expectFallback();
     });
 

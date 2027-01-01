@@ -131,7 +131,7 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
     if (ms < 1) throw new NearestUnavailableError("timeout");
     return ms;
   };
-  const c = await poolFor(vault, Math.min(opts.connectMs, opts.budgetMs)).connect().catch(() => {
+  const c = await poolFor(vault, opts.connectMs).connect().catch(() => {
     throw new NearestUnavailableError("unreachable");
   });
   let broken = true;
