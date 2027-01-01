@@ -11,6 +11,11 @@
  * Two questions, because documents and transcripts have an index each (migrations 012 and 016). Each
  * ORDER BY and its doc_tier predicate must match its index word for word, or the planner scans the table.
  *
+ * AN INDEX WALK CAN MISS. It stops after 20,000 rows, and a passage can be walled off by hundreds of
+ * near-identical ones, so it may return too little although more is there. An answer shorter than asked
+ * is therefore asked again exactly, and the private database, where the wanted collection is a small
+ * part, is always asked exactly (20,465 passages on 2027-01-01: median 300 ms at load 70).
+ *
  * Any failure throws. The caller falls back and says so; an empty answer always means "nothing near".
  */
 import pg from "pg";
@@ -55,17 +60,17 @@ export interface NearestOpts {
  * ORDER BY is the vector index, read in order until the LIMIT, whatever the planner's estimates say.
  */
 export const NEAREST_PLANNER_SETTINGS =
-  "SET LOCAL enable_sort = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL hnsw.iterative_scan = strict_order; " +
-  // The walk ends at the LIMIT, at the end of the index or at the statement's timeout, never quietly at
-  // pgvector's default of 20,000 rows or at work_mem: a collection that is a small part of its index
-  // would come back empty and look searched.
-  "SET LOCAL hnsw.max_scan_tuples = 2147483647; SET LOCAL hnsw.scan_mem_multiplier = 1000";
+  "SET LOCAL enable_sort = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL hnsw.iterative_scan = strict_order";
+
+/** The same for an exact question, which has to sort. */
+export const EXACT_PLANNER_SETTINGS = "SET LOCAL enable_sort = on; SET LOCAL enable_hashjoin = on; SET LOCAL enable_mergejoin = on";
 
 /** One tier's question, its rows in no order. `$1` the prompt's vector, `$2` the number of passages, `$3` the collections, if limited. */
-export function buildNearestQuery(tier: NearestTier, dim: number, limited: boolean): string {
-  const [table, predicate, distance, active] = tier === "documents"
+export function buildNearestQuery(tier: NearestTier, dim: number, limited: boolean, exact: boolean): string {
+  const [table, predicate, indexed, active] = tier === "documents"
     ? ["documents", "cv.doc_tier", "cv.embedding <=> $1::vector", "d.active AND d.invalidated_at IS NULL"]
     : ["origin_documents", "NOT cv.doc_tier", `(cv.embedding::halfvec(${dim})) <=> $1::halfvec(${dim})`, "d.active"];
+  const distance = exact ? "cv.embedding <=> $1::vector" : indexed;
   const scope = limited ? " AND d.collection = ANY($3::text[])" : "";
   return `
     WITH near AS MATERIALIZED (
@@ -73,7 +78,7 @@ export function buildNearestQuery(tier: NearestTier, dim: number, limited: boole
       FROM content_vectors cv
       WHERE ${predicate}
         AND EXISTS (SELECT 1 FROM ${table} d WHERE d.hash = cv.hash AND ${active}${scope})
-      ORDER BY ${distance}
+      ORDER BY ${exact ? `(${distance}) + 0 -- no index has this expression` : distance}
       LIMIT $2
     )
     SELECT d.collection, d.path, near.seq, near.distance
@@ -155,7 +160,6 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
     await c.query(`BEGIN READ ONLY;
       SET LOCAL search_path TO ${schema ? `${c.escapeIdentifier(schema)}, public` : "DEFAULT"};
       SET LOCAL statement_timeout = ${left()};
-      ${NEAREST_PLANNER_SETTINGS};
       SET LOCAL hnsw.ef_search = ${nearestEfSearch(opts.passages)}`);
     const models = (await c.query<{ lo: string | null; hi: string | null }>(
       "SELECT min(model) AS lo, max(model) AS hi FROM content_vectors")).rows[0];
@@ -165,10 +169,14 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
     // The private database is asked for named transcripts only; its documents are none of recall's.
     const tiers: NearestTier[] = collections ? ["transcripts"] : ["documents", "transcripts"];
     for (const tier of tiers) {
-      await c.query(`SET LOCAL statement_timeout = ${left()}`);
       const values: unknown[] = [vector, opts.passages];
       if (collections) values.push(collections);
-      const { rows } = await c.query<NearestPassage>(buildNearestQuery(tier, embedDim(), !!collections), values);
+      const ask = async (exact: boolean) => {
+        await c.query(`${exact ? EXACT_PLANNER_SETTINGS : NEAREST_PLANNER_SETTINGS}; SET LOCAL statement_timeout = ${left()}`);
+        return (await c.query<NearestPassage>(buildNearestQuery(tier, embedDim(), !!collections, exact), values)).rows;
+      };
+      let rows = await ask(!!collections);
+      if (!collections && rows.length < opts.passages) rows = await ask(true);
       for (const r of rows) hits.push({ ...r, seq: Number(r.seq), distance: Number(r.distance) });
     }
     await c.query("COMMIT");

@@ -24,9 +24,11 @@ describe("vecPostgresSettings (vn4rz.174)", () => {
 describe("buildNearestQuery", () => {
   it("returns no text, title or checksum", () => {
     for (const tier of ["documents", "transcripts"] as const) {
-      const sql = buildNearestQuery(tier, 768, true);
+      for (const exact of [true, false]) {
+      const sql = buildNearestQuery(tier, 768, true, exact);
       expect(sql.slice(sql.lastIndexOf("SELECT d."))).toStartWith("SELECT d.collection, d.path, near.seq, near.distance\n");
       expect(sql).not.toContain("content.doc");
+      }
     }
   });
 });

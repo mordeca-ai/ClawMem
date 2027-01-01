@@ -19,7 +19,7 @@ import { fakeEmbedVector, startFakeEmbedServer, type FakeEmbedServer } from "../
 import { servePort } from "../helpers/serve-port.ts";
 import { toVectorLiteral } from "../../src/pg/client.ts";
 import { setPgSchema } from "../../src/pg/config.ts";
-import { buildNearestQuery, closeNearestPools, NEAREST_PLANNER_SETTINGS, nearestPassages } from "../../src/pg/nearest.ts";
+import { buildNearestQuery, closeNearestPools, EXACT_PLANNER_SETTINGS, NEAREST_PLANNER_SETTINGS, nearestPassages } from "../../src/pg/nearest.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { markClosed, markOpen } from "../../src/closed-collections.ts";
 import { createStore, type SearchResult, type Store } from "../../src/store.ts";
@@ -212,47 +212,68 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     }
   });
 
-  it("finds a collection that is a small part of its index, behind hundreds of nearer passages of others", async () => {
-    const c = await secret.pool.connect();
-    const db2 = (await c.query<{ d: string }>("SELECT current_database() AS d")).rows[0]!.d;
+  /** Stands before the real Postgres. Once it sees the question for the nearest passages it does as told. */
+  async function proxy(onQuestion: (sql: string) => "pass" | "drop" | "silence", to = OPEN!): Promise<{ url: string; connections: () => number; close: () => void }> {
+    const target = new URL(to);
+    const sockets = new Set<Socket>();
+    let n = 0;
+    const server = createServer(client => {
+      n++;
+      const up = connect(Number(target.port), target.hostname);
+      let quiet = false;
+      for (const s of [client, up]) { sockets.add(s); s.on("error", () => {}); s.on("close", () => { client.destroy(); up.destroy(); }); }
+      client.on("data", b => {
+        const act = b.includes("near AS MATERIALIZED") ? onQuestion(b.toString()) : "pass";
+        if (act === "drop") client.destroy();
+        else if (act === "silence") quiet = true;
+        if (act === "pass" && !quiet) up.write(b);
+      });
+      up.on("data", b => { if (!quiet) client.write(b); });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const url = new URL(to);
+    url.hostname = "127.0.0.1";
+    url.port = String((server.address() as AddressInfo).port);
+    return { url: url.href, connections: () => n, close: () => { server.close(); for (const s of sockets) s.destroy(); } };
+  }
+
+  /** What each database was asked, in order: by its index, or exactly. */
+  async function asked(passages: number, privateCollections: string[]): Promise<{ open: string[]; private: string[]; paths: string[] }> {
+    const heard = { open: [] as string[], private: [] as string[] };
+    const note = (to: string[]) => (sql: string) => {
+      const tier = sql.includes("FROM origin_documents d") ? "transcripts" : "documents";
+      to.push(`${tier} ${sql.includes("no index has this expression") ? "exactly" : "by index"}`);
+      return "pass" as const;
+    };
+    const [a, b] = [await proxy(note(heard.open)), await proxy(note(heard.private), PRIVATE!)];
+    process.env.CLAWMEM_PG_URL = a.url;
+    process.env.CLAWMEM_PG_NSFW_URL = b.url;
     try {
-      // pgvector's own limit made small instead of a table of more than 20,000 rows.
-      await c.query(`ALTER DATABASE ${quoteIdent(db2)} SET hnsw.max_scan_tuples = 50`);
-      const hits = await nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 10, budgetMs: 60_000, connectMs: 60_000, privateCollections: ["monchujo"] });
-      expect(hits.map(h => h.path)).toContain("records/private.md");
-      expect(hits.filter(h => h.collection === "persona")).toEqual([]);
+      const hits = await nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages, budgetMs: 60_000, connectMs: 60_000, privateCollections });
+      return { ...heard, paths: hits.map(h => `${h.collection}/${h.path}`) };
     } finally {
-      await c.query(`ALTER DATABASE ${quoteIdent(db2)} RESET hnsw.max_scan_tuples`);
-      c.release();
+      await closeNearestPools();
+      a.close();
+      b.close();
     }
+  }
+
+  // An index walk may miss a passage that is there, by chance and not to be staged: so what is tested
+  // is the question, not a miss.
+  it("asks the private database exactly, and finds the one wanted among hundreds of nearer others", async () => {
+    const r = await asked(1, ["monchujo"]);
+    expect(r.private).toEqual(["transcripts exactly"]);
+    expect(r.paths).toContain("monchujo/records/private.md");
+    expect(r.paths.filter(x => x.startsWith("persona/"))).toEqual([]);
+  });
+
+  it("asks the open database by its indexes, and again exactly only when an answer is short", async () => {
+    expect((await asked(1, [])).open).toEqual(["documents by index", "transcripts by index"]);
+    // Five active documents and one active transcript: three are enough documents, not enough transcripts.
+    expect((await asked(3, [])).open).toEqual(["documents by index", "transcripts by index", "transcripts exactly"]);
   });
 
   describe("falls back to the scan, and says so", () => {
-    /** Stands before the real Postgres. Once it sees the question for the nearest passages it does as told. */
-    async function proxy(onQuestion: () => "pass" | "drop" | "silence"): Promise<{ url: string; connections: () => number; close: () => void }> {
-      const target = new URL(OPEN!);
-      const sockets = new Set<Socket>();
-      let n = 0;
-      const server = createServer(client => {
-        n++;
-        const up = connect(Number(target.port), target.hostname);
-        let quiet = false;
-        for (const s of [client, up]) { sockets.add(s); s.on("error", () => {}); s.on("close", () => { client.destroy(); up.destroy(); }); }
-        client.on("data", b => {
-          const act = b.includes("near AS MATERIALIZED") ? onQuestion() : "pass";
-          if (act === "drop") client.destroy();
-          else if (act === "silence") quiet = true;
-          if (act === "pass" && !quiet) up.write(b);
-        });
-        up.on("data", b => { if (!quiet) client.write(b); });
-      });
-      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-      const url = new URL(OPEN!);
-      url.hostname = "127.0.0.1";
-      url.port = String((server.address() as AddressInfo).port);
-      return { url: url.href, connections: () => n, close: () => { server.close(); for (const s of sockets) s.destroy(); } };
-    }
-
     it("when the connection drops in mid-question", async () => {
       const p = await proxy(() => "drop");
       process.env.CLAWMEM_PG_URL = p.url;
@@ -453,13 +474,16 @@ d("meaning search from Postgres (vn4rz.174)", () => {
         await c.query(`${NEAREST_PLANNER_SETTINGS}; SET LOCAL hnsw.ef_search = 400`);
         const probe = [toVectorLiteral(fakeEmbedVector(Q, DIM)), 20];
         for (const [tier, index] of [["documents", "content_vectors_embedding_doc_hnsw_idx"], ["transcripts", "content_vectors_embedding_transcript_hnsw_idx"]] as const) {
-          const sql = buildNearestQuery(tier, DIM, false);
+          const sql = buildNearestQuery(tier, DIM, false, false);
           const plan = (await c.query<{ "QUERY PLAN": string }>(`EXPLAIN (COSTS OFF) ${sql}`, probe)).rows.map(r => r["QUERY PLAN"]).join("\n");
           expect(plan).toContain(index);
           const key = (r: { path: string }) => r.path;
           const found = (await c.query<{ path: string }>(sql, probe)).rows.map(key);
-          await c.query("SAVEPOINT exact; SET LOCAL enable_indexscan = off; SET LOCAL enable_sort = on");
-          const exact = (await c.query<{ path: string }>(sql, probe)).rows.map(key);
+          await c.query(`SAVEPOINT exact; ${EXACT_PLANNER_SETTINGS}`);
+          const exactSql = buildNearestQuery(tier, DIM, false, true);
+          const exactPlan = (await c.query<{ "QUERY PLAN": string }>(`EXPLAIN (COSTS OFF) ${exactSql}`, probe)).rows.map(r => r["QUERY PLAN"]).join("\n");
+          expect(exactPlan).not.toContain("hnsw");
+          const exact = (await c.query<{ path: string }>(exactSql, probe)).rows.map(key);
           await c.query("ROLLBACK TO exact");
           expect(exact).toHaveLength(20);
           expect(found.filter(p => exact.includes(p)).length).toBeGreaterThanOrEqual(16);

@@ -142,7 +142,7 @@ The original query's vector leg does not depend on FTS: FTS only decides whether
 
 - It needs the connection of `CLAWMEM_PG_URL` and migration 016, the index over transcript vectors.
 - `CLAWMEM_VEC_PG_BUDGET_MS` (default 800) bounds the question, and `CLAWMEM_VEC_PG_CONNECT_MS` (default 400) a new connection inside it. After that, SQLite scans with the time that is left. The prompt is not embedded again.
-- `CLAWMEM_VEC_PG_PRIVATE_COLLECTIONS=a,b` also reads the transcripts of those collections from the private database (`CLAWMEM_PG_NSFW_URL`). A private collection of ordinary documents is not found this way. If one of the databases does not answer, the whole search falls back.
+- `CLAWMEM_VEC_PG_PRIVATE_COLLECTIONS=a,b` also reads the transcripts of those collections from the private database (`CLAWMEM_PG_NSFW_URL`). They are searched exactly, without an index. A private collection of ordinary documents is not found this way. If one of the databases does not answer, the whole search falls back.
 - A fallback prints one line with its reason. Under the vector deadline every `[query-timing]` row carries `vec_pg` and `vec_pg_fallback`, the legs served by each, and `vec_pg_skipped`. The fallback is counted before its scan starts, so a deadline cannot hide it.
 - After three failures in a row Postgres is not asked for one minute, so an outage does not cost every search its wait. Those searches scan SQLite at once and count as `vec_pg_skipped`; one line says when such a minute begins. `[vec-leg-timing]` rows carry `pg_ms`.
 
