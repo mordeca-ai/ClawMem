@@ -27,6 +27,7 @@ import { resolvePgCollectionScope } from "./focus-scope.ts";
 import { defaultSqlitePath, syncOriginLifecycle } from "./origin-lifecycle.ts";
 import { listCollections } from "../collections.ts";
 import { formatFrontmatterVocab } from "../indexer.ts";
+import { errorText, headerCounts, headerText, hidesNames, installOutputGate, workingOn } from "./output-gate.ts";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const i = argv.indexOf(name);
@@ -222,7 +223,7 @@ async function main() {
         onDocTierReconcile: r => tierLines.push(r),
         onProgress: m => console.log(m),
       });
-      for (const s of stats) {
+      for (const s of stats) await workingOn(s.collection, () => {
         console.log(formatReindexSummaryLine(s));
         // NEVER SILENTLY SKIP. A one-directional run that says nothing about
         // being one-directional is the vn4rz.41 defect wearing a green run as
@@ -270,7 +271,7 @@ async function main() {
             `(title/description/tags/domain/workstream) was DROPPED, content_type was ` +
             `INFERRED from the filename, and the raw YAML was embedded as body prose:`,
           );
-          for (const [path, msg] of fmFailures) console.log(`    ${path}: ${msg}`);
+          for (const [path, msg] of fmFailures) console.log(`    ${path}: ${headerText(msg)}`);
         }
         // The silent sibling of the line above (master-harness-wzwh8): the block
         // parsed, but under keys the indexer never reads, so the title fell back
@@ -282,10 +283,10 @@ async function main() {
           console.log(
             `  retag backlog (content_type outside the closed ADR-0058 enum, ` +
             `stored as 'unknown' with the raw value in content_type_raw): ` +
-            backlog.map(([k, v]) => `${k}=${v}`).join(", "),
+            headerCounts(s.contentTypeRetagBacklog),
           );
         }
-      }
+      });
       for (const g of gcLines) printContentGc(g);
       for (const t of tierLines) printDocTierReconcile(t);
       break;
@@ -360,7 +361,7 @@ async function main() {
       const backlog = Object.entries(s.recordTypeBacklog);
       console.log(
         `  record_type outside the closed origin vocabulary: ` +
-        (backlog.length ? backlog.map(([k, v]) => `${k}=${v}`).join(", ") : "(none)") +
+        (backlog.length ? headerCounts(s.recordTypeBacklog) : "(none)") +
         ` -- stored as 'unknown' with the raw value in record_type_raw`);
       // ALWAYS printed, zeros included (master-harness-vn4rz.66): counts only,
       // never a path or a matched string. All zero means the collection is not
@@ -426,6 +427,8 @@ async function main() {
         "                   and of those to be written only the ones of this month are\n" +
         "  --limit N        with --full: load the first N files. Otherwise: write at most N of\n" +
         "                   those that have to be written; unchanged files do not count\n" +
+        "  Names and header text of a collection that can hold private sessions are not printed.\n" +
+        "  To find a broken file: CLAWMEM_OPEN_COLLECTIONS=<name> before the command.\n" +
         "  Copies of private documents in the open database are removed in every case but --dry-run,\n" +
         "  whatever --month and --limit say, once the private copy is complete.",
       );
@@ -434,8 +437,18 @@ async function main() {
   await closePool();
 }
 
-main().catch(async e => {
-  console.error(e instanceof Error ? e.message : String(e));
+/** These answer with names, for the person who asked. Every other command works on a collection. */
+const ANSWERS_WITH_NAMES = ["search", "retrieve", "origin-classify"];
+
+function run(): Promise<void> {
+  const [cmd, ...argv] = process.argv.slice(2);
+  const named = (flagValue(argv, "--collection") ?? "").split(",").map(s => s.trim()).find(c => hidesNames(c));
+  return named && !ANSWERS_WITH_NAMES.includes(cmd ?? "") ? workingOn(named, main) : main();
+}
+
+installOutputGate();
+run().catch(async e => {
+  console.error(errorText(e));
   await closePool();
   process.exit(1);
 });
