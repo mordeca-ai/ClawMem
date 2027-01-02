@@ -20,6 +20,7 @@ import { hashContent } from "../indexer.ts";
 import { extractObservations, type Observation, LITERAL_PREDICATES } from "../observer.ts";
 import { updateDirectoryContext } from "../directory-context.ts";
 import { loadConfig } from "../collections.ts";
+import { dropPrivate } from "./private-filter.ts";
 import { getDefaultLlamaCpp } from "../llm.ts";
 import type { ObservationWithDoc } from "../amem.ts";
 import {
@@ -905,9 +906,10 @@ async function detectContradictions(
     existingDocs = store.searchFTS(queryText, 5);
   }
 
-  // Filter to decision/observation docs, exclude same session
+  // Filter to decision/observation docs, exclude same session. No private ones: the judge can be a
+  // cloud model (cemwq.13).
   const sessionPrefix = sessionId.slice(0, 8);
-  const candidates = existingDocs.filter(d =>
+  const candidates = dropPrivate(existingDocs).filter(d =>
     (d.displayPath.includes("decisions/") || d.displayPath.includes("observations/")) &&
     !d.displayPath.includes(sessionPrefix)
   );

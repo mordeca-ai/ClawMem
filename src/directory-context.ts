@@ -11,6 +11,7 @@ import { dirname, join, resolve } from "path";
 import type { Store, DocumentRow, SessionRecord } from "./store.ts";
 import { listCollections } from "./collections.ts";
 import { markedCollections } from "./closed-collections.ts";
+import { dropPrivate } from "./hooks/private-filter.ts";
 
 // =============================================================================
 // Config
@@ -169,7 +170,9 @@ export function getDecisionsForDirectory(store: Store, dirPath: string): Documen
   const cutoffStr = cutoff.toISOString();
 
   // §51.1 D13: content-currency caller — cutoff on effectiveAt
-  const allDecisions = store.getDocumentsByType("decision", 50, { orderBy: "effective", forEverybody: true });
+  const allDecisions = dropPrivate(
+    store.getDocumentsByType("decision", 50, { orderBy: "effective", forEverybody: true }),
+  );
   const results: DocumentRow[] = [];
 
   for (const d of allDecisions) {

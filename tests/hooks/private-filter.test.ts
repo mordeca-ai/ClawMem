@@ -13,8 +13,14 @@ import type { HookInput, HookOutput } from "../../src/hooks.ts";
 import { contextSurfacing } from "../../src/hooks/context-surfacing.ts";
 import { postcompactInject } from "../../src/hooks/postcompact-inject.ts";
 import { pretoolInject } from "../../src/hooks/pretool-inject.ts";
-import { dropPrivate, isPrivateDocument } from "../../src/hooks/private-filter.ts";
+import { dropPrivate, isPrivateDocument, isPrivatePath } from "../../src/hooks/private-filter.ts";
 import { sessionBootstrap } from "../../src/hooks/session-bootstrap.ts";
+import { getDecisionsForDirectory } from "../../src/directory-context.ts";
+import { buildDynamicProfile, updateProfile } from "../../src/profile.ts";
+import { clearConfigCache } from "../../src/collections.ts";
+import { decisionExtractor } from "../../src/hooks/decision-extractor.ts";
+import { DEFAULT_EMBED_MODEL, setDefaultLlamaCpp } from "../../src/llm.ts";
+import { canonicalDocId } from "../../src/store.ts";
 import { stalenessCheck } from "../../src/hooks/staleness-check.ts";
 import { resetVaultCache } from "../../src/pg/vaults.ts";
 import type { Store } from "../../src/store.ts";
@@ -42,14 +48,20 @@ let dir: string;
 let store: Store;
 const savedConfigDir = process.env.CLAWMEM_CONFIG_DIR;
 
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "clawmem-private-filter-"));
+function goodConfig(): void {
   writeFileSync(
     join(dir, "index.yml"),
     "collections:\n" +
       `  docs:\n    path: ${dir}\n    pattern: "**/*.md"\n` +
       `  later-private:\n    path: ${dir}\n    pattern: "**/*.md"\n    vault: nsfw\n`,
   );
+  clearConfigCache();
+  resetVaultCache();
+}
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), "clawmem-private-filter-"));
+  goodConfig();
   process.env.CLAWMEM_CONFIG_DIR = dir;
   resetVaultCache();
 });
@@ -218,5 +230,135 @@ describe("hook output", () => {
     mkdirSync(join(dir, "memory"), { recursive: true });
     writeFileSync(join(dir, "memory", "precompact-state.md"), `## Last User Request\n\n${TOPIC}\n`);
     expectOnlyPublic(await postcompactInject(store, input({ transcriptPath: join(dir, "t.jsonl") })));
+  });
+});
+
+// What is made from documents and read by everybody, and what leaves for another model.
+describe("derived text", () => {
+  const rows = (sql: string, ...args: string[]) => store.db.prepare(sql).run(...args);
+  const session = (path: string, summary: string | null = null) =>
+    rows("INSERT OR REPLACE INTO session_log (session_id, started_at, handoff_path, summary) VALUES ('earlier', ?, ?, ?)",
+      new Date().toISOString(), path, summary as string);
+
+  for (const contentType of ["decision", "hub", "progress"]) {
+    it(`the stored profile: ${contentType}`, async () => {
+      seedEverywhere(contentType, { contentType, body: `- ${PUBLIC} bullet of the harbor\n` });
+      rows("UPDATE content SET doc = replace(doc, ?, ?) WHERE hash IN (SELECT hash FROM documents WHERE title LIKE ?)", PUBLIC, CANARY, `${CANARY}%`);
+      expect(updateProfile(store)).toBe("rebuilt");
+      const body = String(store.getDocumentBody({ filepath: "_clawmem/profile.md", displayPath: "_clawmem/profile.md" } as never));
+      expect(body).toContain(PUBLIC);
+      expect(body).not.toContain(CANARY);
+    });
+  }
+
+  it("the stored profile does not quote an older one of itself", () => {
+    seedDocuments(store, [
+      { collection: "_clawmem", path: "profile.md", title: "User Profile", body: `- ${CANARY} bullet of an old profile\n`, contentType: "hub" },
+      { collection: "docs", path: "guide/hub.md", title: "hub", body: `- ${PUBLIC} bullet of the harbor\n`, contentType: "hub" },
+    ]);
+    expect(updateProfile(store)).toBe("rebuilt");
+    const body = String(store.getDocumentBody({ filepath: "_clawmem/profile.md", displayPath: "_clawmem/profile.md" } as never));
+    expect(body).toContain(PUBLIC);
+    expect(body).not.toContain(CANARY);
+  });
+
+  it("the profile reads a public handoff and no private one, in all three spellings of its path", () => {
+    const body = (mark: string) => `## Current State\n${mark} lies at the third berth\n`;
+    seedDocuments(store, [
+      { collection: "docs", path: "guide/h.md", title: "h", body: body(PUBLIC), contentType: "handoff" },
+      ...PRIVATE.map(([collection, folder]) => ({ collection, path: `${folder}/h.md`, title: "h", body: body(CANARY), contentType: "handoff" })),
+    ]);
+    session("docs/guide/h.md");
+    expect(buildDynamicProfile(store).join()).toContain(PUBLIC);
+    for (const [collection, folder] of PRIVATE) {
+      for (const path of [`${collection}/${folder}/h.md`, `clawmem://${collection}/${folder}/h.md`]) {
+        session(path);
+        expect(buildDynamicProfile(store).join(), path).not.toContain(CANARY);
+      }
+    }
+  });
+
+  it("isPrivatePath", () => {
+    writeFileSync(join(dir, "index.yml"), `collections:\n  docs:\n    path: ${dir}/pub\n    pattern: "*"\n  later-private:\n    path: ${dir}/priv\n    pattern: "*"\n    vault: nsfw\n`);
+    clearConfigCache(); resetVaultCache();
+    try {
+      for (const path of ["docs/a.md", "clawmem://docs/a.md", `${dir}/pub/a.md`, "handoffs/a.md"]) expect(isPrivatePath(path), path).toBe(false);
+      for (const path of ["later-private/a.md", "clawmem://later-private/a.md", `${dir}/priv/a.md`, "clawmem://bj-corpus/a.md",
+        "/x/intelligence/personal/bj/a.md", `${dir}/pub/intelligence/personal/bj/a.md`, `${dir}/elsewhere.md`, `${dir}/public/a.md`, "a.md", ""]) {
+        expect(isPrivatePath(path), path).toBe(true);
+      }
+    } finally { goodConfig(); }
+  });
+
+  it("session-bootstrap: no summary of a session whose handoff is private", async () => {
+    session("handoffs/gone.md", `${PUBLIC} summary`);
+    expect(JSON.stringify(await sessionBootstrap(store, input({ sessionId: "s2" })))).toContain(PUBLIC);
+    session("openclaw-workspace/memory/gone.md", `${CANARY} summary`);
+    expect(JSON.stringify(await sessionBootstrap(store, input({ sessionId: "s3" })))).not.toContain(CANARY);
+  });
+
+  it("decisions for a CLAUDE.md", () => {
+    seedEverywhere("decision", { contentType: "decision", body: "about /srv/harbor/src/x.ts" });
+    const titles = getDecisionsForDirectory(store, "/srv/harbor/src").map((d) => d.title).join();
+    expect(titles).toContain(PUBLIC);
+    expect(titles).not.toContain(CANARY);
+  });
+
+  it("a collection declared private while the process runs", () => {
+    const doc = { collection: "docs", path: "a.md" };
+    expect(isPrivateDocument(doc)).toBe(false);
+    writeFileSync(join(dir, "index.yml"), `collections:\n  docs:\n    path: ${dir}\n    pattern: "*"\n    vault: nsfw\n`);
+    clearConfigCache();
+    try { expect(isPrivateDocument(doc)).toBe(true); } finally { goodConfig(); }
+  });
+
+  it("a config that cannot be read: nothing of a declared collection is public", async () => {
+    seedDocuments(store, [{ collection: "later-private", path: "n/p.md", title: `${CANARY} harbor`, body: CANARY, contentType: "antipattern" }]);
+    writeFileSync(join(dir, "index.yml"), "collections: [unclosed\n  x: {");
+    clearConfigCache(); resetVaultCache();
+    try {
+      expect(isPrivateDocument({ collection: "later-private", path: "n/p.md" })).toBe(true);
+      expect(isPrivatePath(`${dir}/n/p.md`)).toBe(true);
+      expect(JSON.stringify(await postcompactInject(store, input()))).not.toContain(CANARY);
+    } finally { goodConfig(); }
+    expect(isPrivateDocument({ collection: "docs", path: "a.md" })).toBe(false);
+  });
+
+  it("decision-extractor: what the contradiction judge is sent", async () => {
+    let sent = "";
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+      sent += await request.text();
+      return Response.json({ content: [{ type: "text", text: "[]" }], stop_reason: "end_turn", model: "m" });
+    } });
+    const env = { CLAWMEM_JUDGE_URL: `http://127.0.0.1:${server.port}`, CLAWMEM_JUDGE_PROVIDER: "anthropic", CLAWMEM_JUDGE_API_KEY: "x" };
+    const saved = Object.keys(env).map((k) => [k, process.env[k]] as const);
+    Object.assign(process.env, env);
+    const seen = "The harbor lighthouse maintenance uses a weekly schedule";
+    const observed = `<observation>\n  <type>decision</type>\n  <title>Harbor lighthouse plan</title>\n  <facts>\n    <fact>${seen}</fact>\n  </facts>\n  <narrative>Chosen for the harbor.</narrative>\n</observation>`;
+    const unit = new Float32Array([1, 0, 0, 0]);
+    setDefaultLlamaCpp({
+      generate: async (p: string) => ({ text: p.includes("--- TRANSCRIPT ---") ? observed : "[]", model: "f", done: true }),
+      embed: async () => ({ embedding: unit, model: DEFAULT_EMBED_MODEL }),
+      rerank: async () => ({ results: [] }),
+    } as never);
+    try {
+      store.ensureVecTable(4);
+      for (const [collection, mark] of [["docs", PUBLIC], ["bj-corpus", CANARY], ["later-private", CANARY]] as const) {
+        const path = "decisions/d.md";
+        seedDocuments(store, [{ collection, path, title: mark, body: `${mark} ${seen}`, contentType: "decision" }]);
+        const { hash } = store.db.prepare("SELECT hash FROM documents WHERE collection = ?").get(collection) as { hash: string };
+        store.insertEmbedding(hash, 0, 0, unit, DEFAULT_EMBED_MODEL, new Date().toISOString(), "full", undefined, canonicalDocId(collection, path));
+      }
+      const transcriptPath = join(dir, "judge.jsonl");
+      writeFileSync(transcriptPath, ["user", "assistant", "user", "assistant"].map((role, i) =>
+        JSON.stringify({ role, content: `decision ${i}: we adopt the weekly schedule for the harbor lighthouse maintenance` })).join("\n") + "\n");
+      await decisionExtractor(store, input({ sessionId: "judge-test-session", transcriptPath }));
+    } finally {
+      server.stop(true);
+      setDefaultLlamaCpp(null);
+      for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    expect(sent).toContain(PUBLIC); // it was asked, and with a document
+    expect(sent).not.toContain(CANARY);
   });
 });

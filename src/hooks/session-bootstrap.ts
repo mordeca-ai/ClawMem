@@ -22,7 +22,7 @@ import { sanitizeSnippet } from "../promptguard.ts";
 import { getProfile } from "../profile.ts";
 import { includesName, leftOutOf } from "../closed-collections.ts";
 import { hostname } from "os";
-import { dropPrivate, isPrivateDocument } from "./private-filter.ts";
+import { dropPrivate, isPrivatePath } from "./private-filter.ts";
 
 // =============================================================================
 // Config
@@ -189,7 +189,7 @@ function getLatestHandoff(
   if (parts.length >= 2) {
     const collection = parts[0]!;
     const path = parts.slice(1).join("/");
-    const leftOut = includesName(closed, collection) || isPrivateDocument({ collection, path });
+    const leftOut = includesName(closed, collection) || isPrivatePath(handoffPath);
     const docInfo = leftOut ? null : store.findActiveDocument(collection, path);
     if (docInfo) {
       const body = store.getDocumentBody({ filepath: handoffPath, displayPath: handoffPath } as any);
@@ -200,8 +200,8 @@ function getLatestHandoff(
     }
   }
 
-  // Fall back to session summary
-  if (withHandoff.summary && closed.length === 0) {
+  // Fall back to session summary, unless the session's handoff is private: it is about the same work
+  if (withHandoff.summary && closed.length === 0 && !isPrivatePath(handoffPath)) {
     const text = `### Last Session\n${smartTruncate(withHandoff.summary, maxTokens * 4)}`;
     return { text, paths: [] };
   }
