@@ -81,7 +81,7 @@ export function buildNearestQuery(tier: NearestTier, dim: number, limited: boole
       ORDER BY ${exact ? `(${distance}) + 0 -- no index has this expression` : distance}
       LIMIT $2
     )
-    SELECT d.collection, d.path, near.seq, near.distance
+    SELECT d.collection, d.path, near.seq, near.distance, (SELECT count(*)::int FROM near) AS passages
     FROM near JOIN ${table} d ON d.hash = near.hash AND ${active}${scope}`;
 }
 
@@ -154,7 +154,11 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
   const dropped = () => {};
   c.on("error", dropped);
   // The server's own timeout ends a slow question, but not one whose answer never arrives.
-  const silent = setTimeout(cut, Math.max(0, deadline - performance.now()), c);
+  let late = false;
+  const silent = setTimeout(() => {
+    late = true;
+    cut(c);
+  }, Math.max(0, deadline - performance.now()));
   try {
     const schema = pgSchema();
     await c.query(`BEGIN READ ONLY;
@@ -173,15 +177,19 @@ async function askVault(vault: Vault, vector: string, opts: NearestOpts, deadlin
       if (collections) values.push(collections);
       const ask = async (exact: boolean) => {
         await c.query(`${exact ? EXACT_PLANNER_SETTINGS : NEAREST_PLANNER_SETTINGS}; SET LOCAL statement_timeout = ${left()}`);
-        return (await c.query<NearestPassage>(buildNearestQuery(tier, embedDim(), !!collections, exact), values)).rows;
+        return (await c.query<NearestPassage & { passages: number }>(buildNearestQuery(tier, embedDim(), !!collections, exact), values)).rows;
       };
       let rows = await ask(!!collections);
-      if (!collections && rows.length < opts.passages) rows = await ask(true);
-      for (const r of rows) hits.push({ ...r, seq: Number(r.seq), distance: Number(r.distance) });
+      // Counted in passages: one text stored under many paths gives many rows.
+      if (!collections && (rows[0]?.passages ?? 0) < opts.passages) rows = await ask(true);
+      for (const r of rows) hits.push({ collection: r.collection, path: r.path, seq: Number(r.seq), distance: Number(r.distance) });
     }
     await c.query("COMMIT");
     broken = false;
     return hits;
+  } catch (e) {
+    // A connection cut at the deadline reports itself as broken; the reason is the time.
+    throw late ? new NearestUnavailableError("timeout") : e;
   } finally {
     clearTimeout(silent);
     // After a failure the connection is thrown away: its transaction may still be open. It keeps its
@@ -211,8 +219,7 @@ export async function nearestPassages(embedding: ArrayLike<number>, opts: Neares
     return (await Promise.race([asked, late])).flat().sort((a, b) =>
       a.distance - b.distance || (a.path < b.path ? -1 : a.path > b.path ? 1 : a.seq - b.seq));
   } catch (e) {
-    // A connection cut at the deadline reports itself as broken; the reason is the time.
-    throw performance.now() >= deadline ? new NearestUnavailableError("timeout") : failureOf(e);
+    throw failureOf(e);
   } finally {
     clearTimeout(timer);
   }

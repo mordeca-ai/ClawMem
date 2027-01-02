@@ -26,7 +26,7 @@ describe("buildNearestQuery", () => {
     for (const tier of ["documents", "transcripts"] as const) {
       for (const exact of [true, false]) {
       const sql = buildNearestQuery(tier, 768, true, exact);
-      expect(sql.slice(sql.lastIndexOf("SELECT d."))).toStartWith("SELECT d.collection, d.path, near.seq, near.distance\n");
+      expect(sql.slice(sql.lastIndexOf("SELECT d."))).toStartWith("SELECT d.collection, d.path, near.seq, near.distance, (SELECT count(*)::int FROM near) AS passages\n");
       expect(sql).not.toContain("content.doc");
       }
     }

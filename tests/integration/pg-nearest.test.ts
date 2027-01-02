@@ -273,6 +273,17 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     expect((await asked(3, [])).open).toEqual(["documents by index", "transcripts by index", "transcripts exactly"]);
   });
 
+  it("is not fooled by one text stored under many paths: that is one passage, not many", async () => {
+    const t = `${quoteIdent(open.schema)}.origin_documents`;
+    await open.pool.query(`INSERT INTO ${t} (collection, path, title, hash) SELECT 'monchujo', 'copies/' || i, 't', $1 FROM generate_series(1, 5) i`,
+      [hashContent(inPostgres(DOCS.find(f => f.path === "records/one.md")!))]);
+    try {
+      expect((await asked(3, [])).open).toEqual(["documents by index", "transcripts by index", "transcripts exactly"]);
+    } finally {
+      await open.pool.query(`DELETE FROM ${t} WHERE path LIKE 'copies/%'`);
+    }
+  });
+
   it("keeps its connection when the deadline of an answered question passes", async () => {
     const p = await proxy(() => "pass");
     process.env.CLAWMEM_PG_URL = p.url;
