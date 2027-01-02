@@ -284,6 +284,38 @@ d("meaning search from Postgres (vn4rz.174)", () => {
     }
   });
 
+  it("asks again exactly when the index gives nothing at all", async () => {
+    const t = `${quoteIdent(open.schema)}.origin_documents`;
+    await open.pool.query(`UPDATE ${t} SET active = false WHERE path = 'records/one.md'`);
+    try {
+      expect((await asked(1, [])).open).toEqual(["documents by index", "transcripts by index", "transcripts exactly"]);
+    } finally {
+      await open.pool.query(`UPDATE ${t} SET active = true WHERE path = 'records/one.md'`);
+    }
+  });
+
+  it("calls a question cut at its deadline a timeout, whichever timer comes first", async () => {
+    let armed = false;
+    const p = await proxy(() => (armed ? "silence" : "pass"));
+    process.env.CLAWMEM_PG_URL = p.url;
+    const real = globalThis.setTimeout;
+    const ask = (budgetMs: number) => nearestPassages(fakeEmbedVector(Q, DIM), { model: MODEL, passages: 1, budgetMs, connectMs: 60_000, privateCollections: [] });
+    try {
+      await ask(60_000); // connects
+      armed = true;
+      // The cut comes 300 ms before the deadline and the caller's own timer a second after it, so the
+      // connection's own report always arrives first. A very slow host leaves the cut where it was.
+      const moved = (f: () => void, ms?: number, ...r: unknown[]) =>
+        real(f, ms === 2000 ? 3000 : ms !== undefined && ms > 1500 && ms < 2000 ? ms - 300 : ms, ...(r as []));
+      globalThis.setTimeout = moved as unknown as typeof setTimeout;
+      expect(await ask(2000).catch((e: { reason?: string }) => e.reason)).toBe("timeout");
+    } finally {
+      globalThis.setTimeout = real;
+      await closeNearestPools();
+      p.close();
+    }
+  });
+
   it("keeps its connection when the deadline of an answered question passes", async () => {
     const p = await proxy(() => "pass");
     process.env.CLAWMEM_PG_URL = p.url;
