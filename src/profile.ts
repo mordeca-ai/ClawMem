@@ -14,6 +14,7 @@ import type { Store } from "./store.ts";
 import { hashContent } from "./indexer.ts";
 import { smartTruncate } from "./hooks.ts";
 import { MAX_LEVENSHTEIN_LENGTH } from "./limits.ts";
+import { loadConfig } from "./collections.ts";
 import { dropPrivate, isPrivatePath } from "./hooks/private-filter.ts";
 import { markedCollections, pathInCollections } from "./closed-collections.ts";
 
@@ -173,6 +174,9 @@ export type ProfileUpdateOutcome = "rebuilt" | "held-forget" | "held-archive" | 
  * @returns what happened — callers must not report success for anything but `"rebuilt"` (§55.6 D9).
  */
 export function updateProfile(store: Store): ProfileUpdateOutcome {
+  // A config that cannot be read makes every document private, and the profile would be written
+  // empty. This throws first, and the stored one stays.
+  loadConfig();
   const staticFacts = buildStaticProfile(store);
   const dynamicItems = buildDynamicProfile(store);
   const now = new Date().toISOString();

@@ -15,7 +15,7 @@ import { postcompactInject } from "../../src/hooks/postcompact-inject.ts";
 import { pretoolInject } from "../../src/hooks/pretool-inject.ts";
 import { dropPrivate, isPrivateDocument, isPrivatePath } from "../../src/hooks/private-filter.ts";
 import { sessionBootstrap } from "../../src/hooks/session-bootstrap.ts";
-import { getDecisionsForDirectory } from "../../src/directory-context.ts";
+import { getDecisionsForDirectory, getSessionsForDirectory } from "../../src/directory-context.ts";
 import { buildDynamicProfile, updateProfile } from "../../src/profile.ts";
 import { clearConfigCache } from "../../src/collections.ts";
 import { decisionExtractor } from "../../src/hooks/decision-extractor.ts";
@@ -271,19 +271,40 @@ describe("derived text", () => {
     session("docs/guide/h.md");
     expect(buildDynamicProfile(store).join()).toContain(PUBLIC);
     for (const [collection, folder] of PRIVATE) {
-      for (const path of [`${collection}/${folder}/h.md`, `clawmem://${collection}/${folder}/h.md`]) {
+      const file = collection === "docs" || collection === "later-private" ? [`${dir}/${folder}/h.md`] : []; // those with a folder in the config
+      for (const path of [`${collection}/${folder}/h.md`, `clawmem://${collection}/${folder}/h.md`, ...file]) {
         session(path);
         expect(buildDynamicProfile(store).join(), path).not.toContain(CANARY);
       }
     }
   });
 
+  it("a rebuild with a config that cannot be read fails and keeps the stored profile", () => {
+    seedDocuments(store, [{ collection: "docs", path: "guide/hub.md", title: "hub", body: `- ${PUBLIC} bullet of the harbor\n`, contentType: "hub" }]);
+    expect(updateProfile(store)).toBe("rebuilt");
+    writeFileSync(join(dir, "index.yml"), "collections: [unclosed\n  x: {");
+    clearConfigCache();
+    try { expect(() => updateProfile(store)).toThrow(); } finally { goodConfig(); }
+    expect(String(store.getDocumentBody({ filepath: "_clawmem/profile.md", displayPath: "_clawmem/profile.md" } as never))).toContain(PUBLIC);
+  });
+
+  it("sessions for a CLAUDE.md", () => {
+    const changed = JSON.stringify(["/srv/harbor/src/x.ts"]);
+    const found = () => getSessionsForDirectory(store, "/srv/harbor/src").map((s) => s.summary).join();
+    session("handoffs/h.md", `${PUBLIC} summary`);
+    rows("UPDATE session_log SET files_changed = ?", changed);
+    expect(found()).toContain(PUBLIC);
+    session("openclaw-workspace/memory/h.md", `${CANARY} summary`);
+    rows("UPDATE session_log SET files_changed = ?", changed);
+    expect(found()).not.toContain(CANARY);
+  });
+
   it("isPrivatePath", () => {
-    writeFileSync(join(dir, "index.yml"), `collections:\n  docs:\n    path: ${dir}/pub\n    pattern: "*"\n  later-private:\n    path: ${dir}/priv\n    pattern: "*"\n    vault: nsfw\n`);
+    writeFileSync(join(dir, "index.yml"), `collections:\n  docs:\n    path: ${dir}/pub\n    pattern: "*"\n  later-private:\n    path: ${dir}/priv\n    pattern: "*"\n    vault: nsfw\n  nested:\n    path: ${dir}/pub/inner\n    pattern: "*"\n    vault: nsfw\n`);
     clearConfigCache(); resetVaultCache();
     try {
       for (const path of ["docs/a.md", "clawmem://docs/a.md", `${dir}/pub/a.md`, "handoffs/a.md"]) expect(isPrivatePath(path), path).toBe(false);
-      for (const path of ["later-private/a.md", "clawmem://later-private/a.md", `${dir}/priv/a.md`, "clawmem://bj-corpus/a.md",
+      for (const path of ["later-private/a.md", "clawmem://later-private/a.md", `${dir}/priv/a.md`, `${dir}/pub/inner/a.md`, "clawmem://bj-corpus/a.md",
         "/x/intelligence/personal/bj/a.md", `${dir}/pub/intelligence/personal/bj/a.md`, `${dir}/elsewhere.md`, `${dir}/public/a.md`, "a.md", ""]) {
         expect(isPrivatePath(path), path).toBe(true);
       }

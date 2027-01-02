@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "path";
 import type { Store, DocumentRow, SessionRecord } from "./store.ts";
 import { listCollections } from "./collections.ts";
 import { markedCollections } from "./closed-collections.ts";
-import { dropPrivate } from "./hooks/private-filter.ts";
+import { dropPrivate, isPrivatePath } from "./hooks/private-filter.ts";
 
 // =============================================================================
 // Config
@@ -198,7 +198,8 @@ export function getDecisionsForDirectory(store: Store, dirPath: string): Documen
   return results;
 }
 
-function getSessionsForDirectory(store: Store, dirPath: string): SessionRecord[] {
+// Exported for its test.
+export function getSessionsForDirectory(store: Store, dirPath: string): SessionRecord[] {
   // Closed collections (4k2sd.2): a summary does not say what it was made from, and a CLAUDE.md is
   // for everybody, so none is written while anything is marked.
   if (markedCollections(store.db).length > 0) return [];
@@ -209,6 +210,7 @@ function getSessionsForDirectory(store: Store, dirPath: string): SessionRecord[]
 
   for (const s of sessions) {
     if (s.filesChanged.length === 0) continue;
+    if (s.handoffPath && isPrivatePath(s.handoffPath)) continue;
 
     // Check if any changed files are in this directory (with path boundary)
     const resolvedDir = resolve(normalizedDir);
