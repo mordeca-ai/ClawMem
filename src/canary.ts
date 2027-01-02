@@ -36,6 +36,7 @@ import { embedArmOf, parseEmbedInputFp, sentEmbedInput, sha256Hex } from "./embe
 import { buildEmbedFrontmatter } from "./embed-input.ts";
 import { splitDocument } from "./splitter.ts";
 import { canonicalDocId, type Store } from "./store.ts";
+import { shownPath } from "./closed-collections.ts";
 
 export const CANARY_PROBE_VERSION = 2;
 
@@ -244,6 +245,11 @@ export function canaryGate(
   if ("unavailable" in outcome) {
     if (opts.force && !opts.forceGeometry) {
       return { action: "abort", reason: `geometry canary unavailable (${outcome.reason}) — refusing a destructive --force clear against an unvalidated endpoint (override: --force-geometry)` };
+    }
+    if (!opts.forceGeometry) {
+      // master-harness-vn4rz.165: going on here counted an attempt against every document on
+      // the list, and three outages took 1501 of them out of vector search for good.
+      return { action: "abort", reason: `${outcome.reason} No document was touched and no attempt was counted; run 'clawmem embed' again when the server answers.` };
     }
     return { action: "warn", reason: outcome.reason };
   }
@@ -521,7 +527,7 @@ export async function runSampledVectorValidation(
     const storedBuf = new Uint8Array(stored.embedding);
     const storedVec = new Float32Array(storedBuf.buffer, storedBuf.byteOffset, storedBuf.byteLength / 4);
 
-    const where = `${canonical.collection}/${canonical.path}#${row.seq}`;
+    const where = `${canonical.collection}/${shownPath(s.db, canonical.collection, canonical.path)}#${row.seq}`;
     const pre = classifyStoredVectorPreEmbed(row.embed_input_fp, fragText);
     if (pre) {
       result.definitiveFailures.push(`${pre.kind}: ${where} — ${pre.detail}`);

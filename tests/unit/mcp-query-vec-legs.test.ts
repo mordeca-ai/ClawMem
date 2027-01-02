@@ -14,9 +14,12 @@ setDefaultTimeout(0);
  * vec/hyde expansion) through the same worker-pool runner as the CLI `query`.
  *
  * The MCP server is driven in a subprocess against a file-backed vault and a fake embed
- * endpoint that holds every embed request for DELAY_MS and records how many were in flight at
- * once. That is the only signal that tells a parallel run from a sequential one, since both
- * return the same ranked lists:
+ * endpoint that holds every embed request and records how many were in flight at once. It holds
+ * them until as many as the arm must overlap are there (vn4rz.37: two workers had to embed within the
+ * same 250 ms, which a slow host missed), then DELAY_MS more, so one too many would be seen as well.
+ * That is the only signal that tells a parallel run from a sequential one, since both
+ * return the same ranked lists (a run that never overlaps ends red: the driver's MCP client gives the
+ * call up at its own 60 s limit):
  *   - CLAWMEM_QUERY_VEC_PARALLEL=1  → max 1 embed in flight (the old sequential loop)
  *   - default (4)                   → >= 2 in flight (legs overlap)
  * and the ordered result paths must be identical in both arms, for the default call, a
@@ -36,11 +39,20 @@ const LEGS = [
   { type: "vec", query: "ferry schedule for orbital transfers" },
 ];
 
-function startDelayedEmbedServer() {
+function startHoldingEmbedServer(overlap: number) {
   let inFlight = 0;
   let maxInFlight = 0;
+  let open!: () => void;
+  let together: Promise<void>;
+  const expectOverlap = (n: number) => {
+    overlap = n;
+    maxInFlight = 0;
+    together = new Promise<void>(r => { open = r; });
+  };
+  expectOverlap(overlap);
   const server = Bun.serve({
     port: 0,
+    idleTimeout: 0, // a held request is ended by its client, never by this server
     async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname.endsWith("/v1/rerank")) {
@@ -54,6 +66,9 @@ function startDelayedEmbedServer() {
       const inputs = Array.isArray(body.input) ? body.input : [body.input];
       inFlight++;
       maxInFlight = Math.max(maxInFlight, inFlight);
+      if (inFlight >= overlap) open();
+      req.signal.addEventListener("abort", () => open()); // the client gave up: nothing overlaps here
+      await together;
       await new Promise(r => setTimeout(r, DELAY_MS));
       inFlight--;
       return Response.json({
@@ -65,7 +80,7 @@ function startDelayedEmbedServer() {
   return {
     url: `http://127.0.0.1:${server.port}`,
     maxInFlight: () => maxInFlight,
-    reset: () => { maxInFlight = 0; },
+    expectOverlap,
     stop: () => server.stop(true),
   };
 }
@@ -128,11 +143,11 @@ describe("MCP query tool — vector legs run in parallel workers", () => {
     const dir = mkdtempSync(join(tmpdir(), "clawmem-mcp-vec-legs-"));
     const db = join(dir, "index.sqlite");
     seedVault(db);
-    const server = startDelayedEmbedServer();
+    const server = startHoldingEmbedServer(1);
     try {
       const seq = await runArm(db, dir, server.url, "1");
       const seqMax = server.maxInFlight();
-      server.reset();
+      server.expectOverlap(2);
       const par = await runArm(db, dir, server.url);
       const parMax = server.maxInFlight();
 
@@ -160,7 +175,7 @@ describe("MCP query tool — vector legs run in parallel workers", () => {
     const dir = mkdtempSync(join(tmpdir(), "clawmem-mcp-vec-legs-"));
     const db = join(dir, "index.sqlite");
     seedVault(db);
-    const server = startDelayedEmbedServer();
+    const server = startHoldingEmbedServer(2);
     try {
       await runArm(db, dir, server.url, "2");
       expect(server.maxInFlight()).toBe(2);

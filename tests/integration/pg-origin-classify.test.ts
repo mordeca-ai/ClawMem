@@ -160,8 +160,10 @@ d("PG origin classification (vn4rz.66)", () => {
     Object.keys(files).filter(f => f.startsWith(prefix)).sort().map(h);
 
   async function load(extra: Partial<Parameters<typeof loadOriginCollection>[0]> = {}): Promise<OriginLoadStats> {
+    // `full`: these tests are about the write path, so every reload has to take it.
+    // What a load without it does is in pg-origin-delta.test.ts (vn4rz.163).
     const s = await loadOriginCollection({
-      collection: "monchujo", root, pattern: "**/*.md", skipEmbed: true, ...extra,
+      collection: "monchujo", root, pattern: "**/*.md", skipEmbed: true, full: true, ...extra,
     });
     await closePool();
     return s;

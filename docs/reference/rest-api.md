@@ -8,11 +8,39 @@ HTTP REST API for non-MCP clients, web dashboards, cross-machine access, and **O
 ./bin/clawmem serve                          # localhost:7438, no auth
 ./bin/clawmem serve --port 8080              # custom port
 CLAWMEM_API_TOKEN=secret ./bin/clawmem serve # with bearer token auth
+CLAWMEM_SERVE_ROUTES="POST /query,GET /health" ./bin/clawmem serve # only these two routes
 ```
 
 ## Authentication
 
 Set `CLAWMEM_API_TOKEN` to require `Authorization: Bearer <token>` on all requests. If unset, access is open (localhost-only by default).
+
+## Route limit
+
+Set `CLAWMEM_SERVE_ROUTES` to the routes this server should answer. Callers that only search need no `/export` and no write routes.
+
+```bash
+CLAWMEM_SERVE_ROUTES="POST /query,GET /health" clawmem serve
+```
+
+- Each entry is `METHOD /path`, separated by commas, spelled as in the tables below. A parameter stays a placeholder: `GET /documents/:docid`. `POST /query` is the `clawmem query` pipeline that `clawmem serve` adds to these routes.
+- Unset: every route answers.
+- Set: only the listed routes answer. Every other request gets `403` with a JSON error that names the setting. This covers `HEAD` and unknown methods and paths. The request body is not read.
+- A request without a valid token still gets `401`, whether its route is open or not.
+- A CORS preflight (`OPTIONS`) is answered as before. It returns no data and runs no route.
+- An empty value or an unknown entry stops the start with a non-zero exit code.
+- The start-up output lists the open routes, or `all`.
+
+The [OpenClaw plugin](../guides/openclaw-plugin.md) agent tools need `POST /search`, `GET /documents/:docid`, `GET /sessions`, `GET /timeline/:docid` and `GET /graph/similar/:docid`. List them if that plugin uses this server.
+
+## Closed collections
+
+While a [collection is closed](cli.md#closed-collections) in the index and `CLAWMEM_OPEN_COLLECTIONS` does not open it for this server:
+
+- `POST /query` leaves its documents out. A request that names it, with `collection` or through the focus of its `session_id`, gets `403`. The server goes on.
+- An unscoped `POST /query` under a short `CLAWMEM_QUERY_VEC_DEADLINE_MS` or `CLAWMEM_QUERY_BUDGET_MS` answers from words only, on every call: the vector stage has to read all open vectors each time, and the deadline ends it. The answer is marked `degraded`. Name the collection to get vector results.
+- `GET /health`, `GET /lifecycle/status`, `POST /reindex`, `POST /graphs/build` and the `pin`, `snooze` and `forget` routes answer as before.
+- Every other route gets `403`, and the server does not start (exit 3) with one of them open. Limit the routes with `CLAWMEM_SERVE_ROUTES`.
 
 ## Endpoints
 

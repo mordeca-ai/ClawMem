@@ -7,6 +7,7 @@ import { createStore, prewarmVectors, startPeriodicPrewarm, resolvePrewarmInterv
 import { hashContent } from "../../src/indexer.ts";
 import { wasPromptSeenRecently } from "../../src/hooks.ts";
 import { clearConfigCache } from "../../src/config.ts";
+import { withinTurns } from "../helpers/loop-turns.ts";
 
 // ADR-0213: liveness is the lander's freeze watchdog, not a per-test wall-clock bound.
 setDefaultTimeout(0);
@@ -174,10 +175,14 @@ describe("startPeriodicPrewarm — periodic re-warm keeps the OS cache hot (B5 O
 
     let ticks = 0;
     let lastRan = false;
-    const timer = startPeriodicPrewarm(store.db, 15, (ran) => { ticks++; lastRan = ran; });
+    let secondTick!: () => void;
+    const periodic = new Promise<void>(r => { secondTick = r; });
+    const timer = startPeriodicPrewarm(store.db, 15, (ran) => { lastRan = ran; if (++ticks === 2) secondTick(); });
     expect(timer).not.toBeNull();
 
-    await new Promise(r => setTimeout(r, 90));      // ~6 ticks at 15ms
+    // Wait for the second tick itself (vn4rz.37): a fixed 90 ms gave a slow host time for one only. A
+    // timer that fires once never brings it, and the limit in event loop turns ends the test red.
+    await withinTurns("second prewarm tick", periodic);
     const whileActive = ticks;
     // Bug-first: a one-shot (setTimeout) or a stub that never re-fires would leave this <= 1.
     expect(whileActive).toBeGreaterThanOrEqual(2);  // genuinely PERIODIC, not one-shot

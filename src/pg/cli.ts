@@ -27,6 +27,7 @@ import { resolvePgCollectionScope } from "./focus-scope.ts";
 import { defaultSqlitePath, syncOriginLifecycle } from "./origin-lifecycle.ts";
 import { listCollections } from "../collections.ts";
 import { formatFrontmatterVocab } from "../indexer.ts";
+import { errorText, headerCounts, headerText, hidesNames, installOutputGate, workingOn } from "./output-gate.ts";
 
 function flagValue(argv: string[], name: string): string | undefined {
   const i = argv.indexOf(name);
@@ -222,7 +223,7 @@ async function main() {
         onDocTierReconcile: r => tierLines.push(r),
         onProgress: m => console.log(m),
       });
-      for (const s of stats) {
+      for (const s of stats) await workingOn(s.collection, () => {
         console.log(formatReindexSummaryLine(s));
         // NEVER SILENTLY SKIP. A one-directional run that says nothing about
         // being one-directional is the vn4rz.41 defect wearing a green run as
@@ -270,7 +271,7 @@ async function main() {
             `(title/description/tags/domain/workstream) was DROPPED, content_type was ` +
             `INFERRED from the filename, and the raw YAML was embedded as body prose:`,
           );
-          for (const [path, msg] of fmFailures) console.log(`    ${path}: ${msg}`);
+          for (const [path, msg] of fmFailures) console.log(`    ${path}: ${headerText(msg)}`);
         }
         // The silent sibling of the line above (master-harness-wzwh8): the block
         // parsed, but under keys the indexer never reads, so the title fell back
@@ -282,10 +283,10 @@ async function main() {
           console.log(
             `  retag backlog (content_type outside the closed ADR-0058 enum, ` +
             `stored as 'unknown' with the raw value in content_type_raw): ` +
-            backlog.map(([k, v]) => `${k}=${v}`).join(", "),
+            headerCounts(s.contentTypeRetagBacklog),
           );
         }
-      }
+      });
       for (const g of gcLines) printContentGc(g);
       for (const t of tierLines) printDocTierReconcile(t);
       break;
@@ -311,13 +312,42 @@ async function main() {
         embedBatchSize: argv.includes("--batch-size")
           ? Number(flagValue(argv, "--batch-size")) : undefined,
         vault,
+        full: argv.includes("--full"),
+        dryRun: argv.includes("--dry-run"),
         onProgress: m => console.log(m),
       });
-      console.log(
+      // A dry run opens its first line with other words, so that a caller which
+      // looks for the summary of a load never takes it for one.
+      if (s.delta?.dryRun) console.log(
+        `DRY RUN ${s.collection}: ${s.filesSeen} files seen, nothing written, ` +
+        `${(s.wallClockMs / 1000).toFixed(1)}s`);
+      else console.log(
         `${s.collection}: ${s.recordsWritten} records written of ${s.filesSeen} seen, ` +
         `${s.hashesAlreadyEmbedded} hashes already embedded (not re-embedded), ` +
         `${s.fragmentsEmbedded} fragments embedded, ${s.embedFailures} embed failures, ` +
         `${(s.wallClockMs / 1000).toFixed(1)}s`);
+      // Counts only (master-harness-vn4rz.163): what the comparison found.
+      if (s.delta) {
+        const d = s.delta, w = d.written;
+        console.log(
+          `  ${d.unchanged} unchanged; ${d.dryRun ? "would write" : "written"}: ${w.new} new, ` +
+          `${w.textChanged} text changed, ${w.valuesChanged} values changed, ` +
+          `${w.movedToPrivate} moved to private, ${w.severalRows} with several rows for one path, ` +
+          `${w.vectorsMissing} vectors missing, ${w.textMissing} text missing, ` +
+          `${w.unreadable} not readable at first; ${d.leftOut} left out (--month, --limit)`);
+        const cols = Object.entries(d.changedColumns).sort();
+        if (cols.length) console.log(`  columns that differ: ${cols.map(([k, v]) => `${k}=${v}`).join(", ")}`);
+        console.log(
+          `  private documents with a copy in the open database: ${d.openCopies}, ` +
+          `open rows of private sessions without a file: ${d.openRowsWithoutFile}; ` +
+          `files read in ${(d.readMs / 1000).toFixed(1)}s, compared in ${(d.compareMs / 1000).toFixed(1)}s`);
+      } else console.log("  full load: every file written, nothing compared");
+      // Always printed: above 0 the caller must come back (tools/clawmem-pg-reindex reads it).
+      console.log(`  ${s.leftForNextRun} left for the next run (not readable, or changed while this one ran)`);
+      if (s.openCopiesLeft !== null)
+        console.log(`  ${s.openCopiesLeft} copies of private sessions left in the open database`);
+      if (s.keptPrivateSessions > 0)
+        console.log(`  ${s.keptPrivateSessions} session(s) kept private because the private database holds them, not because of their files`);
       console.log("  per-partition:");
       for (const [k, v] of Object.entries(s.perMonth).sort())
         console.log(`    ${k.padEnd(32)} ${String(v).padStart(7)}`);
@@ -327,11 +357,11 @@ async function main() {
       console.log(
         `  DEFAULT partition (origin_documents_unassigned): ${s.unassigned} record(s) ` +
         `with no resolvable authored_at`);
-      for (const p of s.unassignedPaths) console.log(`    ${p}`);
+      if (!s.delta?.dryRun) for (const p of s.unassignedPaths) console.log(`    ${p}`);
       const backlog = Object.entries(s.recordTypeBacklog);
       console.log(
         `  record_type outside the closed origin vocabulary: ` +
-        (backlog.length ? backlog.map(([k, v]) => `${k}=${v}`).join(", ") : "(none)") +
+        (backlog.length ? headerCounts(s.recordTypeBacklog) : "(none)") +
         ` -- stored as 'unknown' with the raw value in record_type_raw`);
       // ALWAYS printed, zeros included (master-harness-vn4rz.66): counts only,
       // never a path or a matched string. All zero means the collection is not
@@ -386,15 +416,39 @@ async function main() {
         "[--collection a,b] [--limit N] [--no-embed] [--reembed] [--no-sweep] [--month YYYY-MM] " +
         "[--before DATE] [--apply] [--query TEXT] [--timeout-ms N] [--no-gc] [origin-classify: --json] " +
         `[gc: --dry-run --batch-size N (${CONTENT_GC_DEFAULTS.batchSize}) ` +
-        `--max-batches N (${CONTENT_GC_DEFAULTS.maxBatches}) --grace-seconds N (${CONTENT_GC_DEFAULTS.graceSeconds})]`,
+        `--max-batches N (${CONTENT_GC_DEFAULTS.maxBatches}) --grace-seconds N (${CONTENT_GC_DEFAULTS.graceSeconds})] ` +
+        "[origin-load: --full --dry-run]\n" +
+        "\n" +
+        "origin-load reads every file and writes only those that are not in the database as they\n" +
+        "would be written.\n" +
+        "  --full           write every file, compare nothing\n" +
+        "  --dry-run        compare and count only; writes nothing, embeds nothing (not with --full)\n" +
+        "  --month YYYY-MM  with --full: load this month only. Otherwise: every file is compared,\n" +
+        "                   and of those to be written only the ones of this month are\n" +
+        "  --limit N        with --full: load the first N files. Otherwise: write at most N of\n" +
+        "                   those that have to be written; unchanged files do not count\n" +
+        "  Names and header text of a collection that can hold private sessions are not printed.\n" +
+        "  To find a broken file: CLAWMEM_OPEN_COLLECTIONS=<name> before the command.\n" +
+        "  Copies of private documents in the open database are removed in every case but --dry-run,\n" +
+        "  whatever --month and --limit say, once the private copy is complete.",
       );
       process.exit(2);
   }
   await closePool();
 }
 
-main().catch(async e => {
-  console.error(e instanceof Error ? e.message : String(e));
+/** These answer with names, for the person who asked. Every other command works on a collection. */
+const ANSWERS_WITH_NAMES = ["search", "retrieve", "origin-classify"];
+
+function run(): Promise<void> {
+  const [cmd, ...argv] = process.argv.slice(2);
+  const named = (flagValue(argv, "--collection") ?? "").split(",").map(s => s.trim()).find(c => hidesNames(c));
+  return named && !ANSWERS_WITH_NAMES.includes(cmd ?? "") ? workingOn(named, main) : main();
+}
+
+installOutputGate();
+run().catch(async e => {
+  console.error(errorText(e));
   await closePool();
   process.exit(1);
 });

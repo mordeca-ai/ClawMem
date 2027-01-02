@@ -106,7 +106,12 @@ describe("WorkerLoadGuard", () => {
 describe("a worker cut during load, on a real Worker", () => {
   // The terminate is held until the loaded signal. The leg already queued on the worker can start
   // first, and terminate does not stop a thread inside a blocking call: that thread must not hold
-  // the process open. The busy main thread forces the order.
+  // the process open. The host forces that order by events, not by time (ADR-0213): it asks for the
+  // terminate while the worker loads, then blocks its own thread until the scan has started, so it
+  // can see the loaded signal only after that. It used to block for 2 s and hope the scan had
+  // started by then; on a busy host it had not (master-harness-vn4rz.37).
+  // A guard that does not let go is RED, not a hang: unreffed ticks count turns of an event loop
+  // that should have ended, and the host exits with its own code.
   it("does not hold the process open for the scan the worker started first", async () => {
     const dir = mkdtempSync(join(tmpdir(), "load-guard-"));
     const guardPath = resolve(
@@ -114,6 +119,7 @@ describe("a worker cut during load, on a real Worker", () => {
       "../../src/worker-load-guard.ts",
     );
     const started = join(dir, "scan-started");
+    const failed = join(dir, "load-failed");
     try {
       writeFileSync(
         join(dir, "w.ts"),
@@ -123,17 +129,30 @@ describe("a worker cut during load, on a real Worker", () => {
            writeFileSync(${JSON.stringify(started)}, "1");
            Bun.sleepSync(3_600_000); // an hour: the host can only exit by not waiting for it
          };
-         postWorkerLoaded();`,
+         try { postWorkerLoaded(); } catch (e) { writeFileSync(${JSON.stringify(failed)}, String(e)); throw e; }`,
       );
       writeFileSync(
         join(dir, "host.ts"),
-        `import { WorkerLoadGuard } from ${JSON.stringify(guardPath)};
+        `import { existsSync } from "node:fs";
+         import { WorkerLoadGuard } from ${JSON.stringify(guardPath)};
+         const fail = (code, why) => { console.error(why); process.exit(code); };
          const w = new Worker(${JSON.stringify(join(dir, "w.ts"))});
+         let cuts = 0;
+         const cut = w.terminate.bind(w);
+         w.terminate = () => { cuts++; return cut(); };
          const g = new WorkerLoadGuard(w);
-         w.onmessage = (ev) => { g.observe(ev.data); };
+         w.onmessage = (ev) => {
+           if (!g.observe(ev.data)) return;
+           let turns = 200; // far more than the none an event loop with nothing left takes
+           setInterval(() => { if (--turns === 0) fail(3, "the worker holds the process open"); }, 1).unref();
+         };
          w.postMessage("leg");
          g.terminate();
-         setTimeout(() => Bun.sleepSync(2_000), 0);`,
+         if (cuts !== 0) fail(4, "terminated while the worker was loading");
+         while (!existsSync(${JSON.stringify(started)})) {
+           if (existsSync(${JSON.stringify(failed)})) fail(5, "the worker could not say that it had loaded");
+           Bun.sleepSync(5);
+         }`,
       );
       const t0 = performance.now();
       const proc = Bun.spawn([process.execPath, join(dir, "host.ts")], {
@@ -143,7 +162,7 @@ describe("a worker cut during load, on a real Worker", () => {
       const stderr = new Response(proc.stderr).text();
       const code = await proc.exited;
       expect(code, await stderr).toBe(0);
-      expect(existsSync(started)).toBe(true); // the control: the scan did start before the terminate
+      expect(existsSync(started)).toBe(true); // the control: the scan did start before the loaded signal was seen
       console.error(`[worker-load-guard] host exited after ${Math.round(performance.now() - t0)} ms`);
     } finally {
       rmSync(dir, { recursive: true, force: true });

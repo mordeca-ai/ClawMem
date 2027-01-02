@@ -367,7 +367,8 @@ d("PG lexical (FTS) read path", () => {
     // RESTORE -> GREEN, in the same case: with the lock gone the identical call
     // returns results. That is what proves the throw came from the induced
     // condition and not from the timeout being permanently broken.
-    const after = await search("marmalade", { collections: "research", statementTimeoutMs: 400 });
+    // Without a limit (0): this half shows that nothing blocks, not how fast the host is (vn4rz.37).
+    const after = await search("marmalade", { collections: "research", statementTimeoutMs: 0 });
     expect(after.map(r => r.displayPath)).toEqual([
       "research/weight-title.md", "research/weight-body.md",
     ]);
@@ -377,11 +378,18 @@ d("PG lexical (FTS) read path", () => {
     // SET LOCAL unwinds with the transaction; a session SET would still be
     // visible on the same client afterwards — the connection a later caller
     // would inherit.
+    // The search runs without a limit (0, vn4rz.37), so the session gets a value of its own first: a
+    // session SET inside the search would leave a 0 where that value stood.
     await withSchema(async c => {
-      await pgSearchFts(c, "marmalade", { collections: "research", statementTimeoutMs: 400 });
-      const { rows } = await c.query<{ v: string }>(
-        "SELECT current_setting('statement_timeout') AS v");
-      expect(rows[0]!.v).toBe("0");
+      await c.query("SET statement_timeout = '1d'");
+      try {
+        await pgSearchFts(c, "marmalade", { collections: "research", statementTimeoutMs: 0 });
+        const { rows } = await c.query<{ v: string }>(
+          "SELECT current_setting('statement_timeout') AS v");
+        expect(rows[0]!.v).toBe("1d");
+      } finally {
+        await c.query("RESET statement_timeout");
+      }
       // And the connection is usable — not stuck in an aborted transaction.
       const { rows: ok } = await c.query<{ n: number }>("SELECT 1 AS n");
       expect(ok[0]!.n).toBe(1);

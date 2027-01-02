@@ -13,6 +13,7 @@
  */
 
 import type { Store } from "./store.ts";
+import { shownPath } from "./closed-collections.ts";
 import type { LlamaCpp } from "./llm.ts";
 import { extractJsonFromLLM } from "./amem.ts";
 import { isSchemaPlaceholder } from "./schema-placeholder.ts";
@@ -46,6 +47,7 @@ interface DocumentToEnrich {
   id: number;
   hash: string;
   title: string;
+  collection: string;
 }
 
 export type TrendEnum = 'NEW' | 'STABLE' | 'STRENGTHENING' | 'WEAKENING' | 'STALE';
@@ -402,7 +404,7 @@ export async function runConsolidationTick(
 async function backfillAmem(store: Store, llm: LlamaCpp): Promise<void> {
   const docs = store.db
     .prepare<DocumentToEnrich, []>(
-      `SELECT id, hash, title
+      `SELECT id, hash, title, collection
        FROM documents
        WHERE amem_keywords IS NULL AND active = 1
        ORDER BY created_at ASC
@@ -422,11 +424,11 @@ async function backfillAmem(store: Store, llm: LlamaCpp): Promise<void> {
       // that did not happen and will be retried on the next run.
       const noteStored = await store.storeMemoryNote(doc.id, note);
       if (!noteStored) {
-        console.log(`[consolidation] Skipped doc ${doc.id} (${doc.title}) — enrichment produced nothing; still eligible for backfill`);
+        console.log(`[consolidation] Skipped doc ${doc.id} (${shownPath(store.db, doc.collection, doc.title)}) — enrichment produced nothing; still eligible for backfill`);
         continue;
       }
       await store.generateMemoryLinks(llm, doc.id);
-      console.log(`[consolidation] Enriched doc ${doc.id} (${doc.title})`);
+      console.log(`[consolidation] Enriched doc ${doc.id} (${shownPath(store.db, doc.collection, doc.title)})`);
     } catch (err) {
       console.error(`[consolidation] Failed to enrich doc ${doc.id}:`, err);
     }

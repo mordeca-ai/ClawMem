@@ -43,6 +43,8 @@ interface StubOptions {
   contextTokens: number | null;
   /** When set, /v1/embeddings NEVER responds for an input longer than this. */
   stallOverChars?: number;
+  /** Called when such an input has arrived and stalls. */
+  onStall?: () => void;
 }
 
 function startStubEmbedServer(opts: StubOptions) {
@@ -72,6 +74,7 @@ function startStubEmbedServer(opts: StubOptions) {
         if (opts.stallOverChars !== undefined && inputs.some(i => i.length > opts.stallOverChars!)) {
           // Model the measured failure: the endpoint accepts the body and never
           // answers, so the client's deadline is what ends the call.
+          opts.onStall?.();
           await new Promise(() => {});
         }
         return Response.json({
@@ -228,14 +231,25 @@ describe("vn4rz.42 A2: the budget is DERIVED from the endpoint's advertised cont
 
 describe("vn4rz.42 A3: no breaker cascade behind an oversized fragment", () => {
   it("an oversized fragment followed by normal fragments all embed successfully", async () => {
-    // Short deadline so a RED run (unbounded input -> stall) fails in seconds
-    // rather than at the 60s production default.
-    process.env.CLAWMEM_REMOTE_FETCH_TIMEOUT_MS = "2000";
+    // The fetch deadlines pass when the endpoint has stalled, and only then (vn4rz.37): a RED run
+    // (unbounded input -> stall) ends at once with the deadline's own error, and a healthy answer has
+    // no limit to beat. (The 2000 ms set here before were never read: src/llm.ts reads the variable once,
+    // at import.)
+    const realTimeout = AbortSignal.timeout;
+    const deadlines: AbortController[] = [];
+    AbortSignal.timeout = () => {
+      const c = new AbortController();
+      deadlines.push(c);
+      return c.signal;
+    };
     const stub = startStubEmbedServer({
       contextTokens: DISTINCT_CONTEXT_TOKENS,
       // Exactly the failure mechanism: the endpoint stalls on anything past its
       // advertised context, it never returns an error.
       stallOverChars: budgetFor(DISTINCT_CONTEXT_TOKENS),
+      onStall: () => {
+        for (const c of deadlines) c.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      },
     });
     try {
       const llm = new LlamaCpp({ remoteEmbedUrl: stub.url, remoteEmbedModel: "embeddinggemma" });
@@ -249,7 +263,9 @@ describe("vn4rz.42 A3: no breaker cascade behind an oversized fragment", () => {
         expect(r).not.toBeNull();
       }
       expect(stub.received).toHaveLength(6);
+      expect(deadlines.length).toBeGreaterThanOrEqual(6); // every fetch did carry a deadline
     } finally {
+      AbortSignal.timeout = realTimeout;
       stub.stop();
     }
   });

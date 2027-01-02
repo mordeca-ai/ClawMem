@@ -10,10 +10,12 @@ import {
   QueryBudgetExpired,
   QUERY_BUDGET_MAX_MS,
   queryBudgetMs,
+  queryBudgetTestGraceMs,
   submitWithBudget,
   withinBudget,
 } from "../../src/query-budget.ts";
 import { fakeEmbedVector, goldenRerankScore } from "../helpers/fake-embed-server.ts";
+import { servePort } from "../helpers/serve-port.ts";
 
 /**
  * master-harness-vn4rz.134 — one whole-request budget for POST /query.
@@ -100,6 +102,28 @@ describe("QueryBudget", () => {
     expect(on.testClockStage).toBe("rerank");
     expect(on.clockRunning()).toBe(false);
     expect(QueryBudget.fromEnv(0, { CLAWMEM_QUERY_BUDGET_MS: "0", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank" })).toBeNull();
+  });
+
+  it("onDeferredExpiry fires a budget after a deferred clock starts, and never for a clock from arrival (vn4rz.37)", async () => {
+    let fired = 0;
+    new QueryBudget(5).onDeferredExpiry(() => fired++); // production's clock: the caller's own timer holds it
+    await sleep(100);
+    expect(fired).toBe(0);
+    const deferred = new QueryBudget(5, undefined, undefined, "vec_leg");
+    const spent = new Promise<void>((resolve) => deferred.onDeferredExpiry(resolve));
+    void spent.then(() => fired++);
+    await sleep(100); // twenty budgets, but the stage has not come
+    expect(fired).toBe(0);
+    deferred.stageStarted("vec_leg");
+    await spent; // a call that never comes stands still here, and the freeze watchdog names the test
+    expect(fired).toBe(1);
+  });
+
+  it("the grace is the constant unless the test seam names a whole number of ms (vn4rz.37)", () => {
+    for (const v of [undefined, "", "0", "-1", "soon", "99999999999"]) {
+      expect(queryBudgetTestGraceMs({ CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS: v })).toBeUndefined();
+    }
+    expect(queryBudgetTestGraceMs({ CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS: "250" })).toBe(250);
   });
 });
 
@@ -400,7 +424,8 @@ function serveEnv(extra: Record<string, string>): Record<string, string> {
   };
 }
 
-type Timing = { counts: Record<string, number>; stages: Record<string, { ms: number }> };
+/** `startup_ms` (the pipeline's start) and every `start_ms` count from the serve's own process start. */
+type Timing = { startup_ms: number; counts: Record<string, number>; stages: Record<string, { start_ms: number; ms: number }> };
 type Hit = { file: string; searchScore: number };
 type Reply = { status: number; body: any; ms: number };
 
@@ -409,6 +434,8 @@ type Serve = {
   /** Headers go out now and the body `bodyDelayMs` later: the request has arrived but is unread. */
   postSlowBody: (query: string, bodyDelayMs: number) => Promise<Reply>;
   timings: () => Promise<Timing[]>;
+  /** Resolves when the serve's main thread has answered a request of no cost. */
+  health: () => Promise<void>;
   /** The serve's stderr, once it has been stopped. */
   log: () => Promise<string>;
 };
@@ -417,16 +444,13 @@ async function withServe(
   extra: Record<string, string>,
   fn: (s: Serve) => Promise<void>,
 ): Promise<void> {
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
-  const port = probe.port as number;
-  probe.stop(true);
   const proc = Bun.spawn(
-    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", String(port)],
-    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "ignore", stderr: "pipe" },
+    [process.execPath, "src/clawmem.ts", "serve", "--host", "127.0.0.1", "--port", "0"],
+    { cwd: REPO_ROOT, env: serveEnv(extra), stdout: "pipe", stderr: "pipe" },
   );
   const stderr = new Response(proc.stderr).text();
   let stoppedByUs = false;
-  const base = `http://127.0.0.1:${port}`;
+  const base = `http://127.0.0.1:${await servePort(proc, stderr)}`;
   try {
     // No wall-clock bound on start-up (ADR-0213): a serve that never comes up either exits, which
     // ends this loop with its stderr, or hangs, which the lander's freeze watchdog catches.
@@ -474,6 +498,9 @@ async function withServe(
         });
         const body = await res.json();
         return { status: res.status, body, ms: performance.now() - t0 };
+      },
+      health: async () => {
+        await (await fetch(`${base}/health`)).text();
       },
       log: async () => {
         await stop();
@@ -555,6 +582,11 @@ afterAll(() => {
 
 // Positive control: QUERY_BUDGET_TEST_CONTROL=off leaves the budget unset, and B1 and B2 go RED.
 const BUDGET = (ms: number) => (process.env.QUERY_BUDGET_TEST_CONTROL === "off" ? "0" : String(ms));
+
+// No grace answer at all (vn4rz.37). For the tests of the pipeline's own cut: with the 1000 ms grace, a
+// host that built the cut reply more slowly than that got the backstop's answer, and the test went red.
+// None of them can hang without it: every stall they set ends by itself, and the counts are then wrong.
+const NO_GRACE = { CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS: String(QUERY_BUDGET_MAX_MS) };
 
 describe("store.rerank with failOnAbort (the budget's abort must not fall through to the local reranker)", () => {
   const docs = Array.from({ length: 3 }, (_, i) => ({ file: `f${i}`, text: `doc ${i}` }));
@@ -742,10 +774,8 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
           expect(r.body.degraded).toBe(true);
           expect(r.body.degraded_reason).toBe("query_budget_expired");
         }
-        // The request that ran returns what it had: the FTS hit. The queued ones had nothing yet.
-        const withHits = replies.filter((r) => hitsOf(r.body).length > 0);
-        expect(withHits.length).toBeGreaterThanOrEqual(1);
-        expect(hitsOf(withHits[0]!.body).map((h) => h.file)).toContain("alpha/ferry.md");
+        // What a cut request returns (the FTS hit it already had) is asserted by B4 and B5 (vn4rz.37):
+        // here the clock must run from arrival, so on a slow host it can end before FTS has answered.
         const timings = await s.timings();
         expect(timings.length).toBe(4);
         for (const t of timings) expect(t.counts.query_budget_expired).toBe(1);
@@ -819,11 +849,13 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
     // starts when the vector stage does (r4qjk.836): timed from arrival, FTS and expansion spent it
     // first on a throttled host, the vector stage never ran, and vec_deadline_expired was never counted.
     await withServe(
-      { CLAWMEM_QUERY_BUDGET_MS: "1500", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "6000" },
+      { CLAWMEM_QUERY_BUDGET_MS: "1500", CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec", CLAWMEM_VEC_SCAN_TEST_BLOCK_MS: "6000", ...NO_GRACE },
       async (s) => {
         const r = await s.post(Q_BLOCK);
         expect(r.status).toBe(200);
         expect(r.body.degraded_reason).toBe("query_budget_expired");
+        // The request returns what it had when it was cut: the FTS hit (vn4rz.37, moved here from B1).
+        expect(hitsOf(r.body).map((h) => h.file)).toContain("alpha/ferry.md");
         const [t] = await s.timings();
         expect(t!.stages.vec_legs).toBeDefined(); // the scan the budget cut really ran
         expect(t!.counts.query_budget_expired).toBe(1);
@@ -843,6 +875,8 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
         const r = await s.post(Q_BLOCK);
         expect(r.status).toBe(200);
         expect(r.body.degraded_reason).toBe("vec_deadline_expired");
+        // FTS ran beside the scan that was cut, and its hit stays (vn4rz.37, moved here from B1).
+        expect(hitsOf(r.body).map((h) => h.file)).toContain("alpha/ferry.md");
         const [t] = await s.timings();
         expect(t!.counts.vec_deadline_expired).toBe(1);
         expect(t!.counts.query_budget_expired).toBe(0);
@@ -898,43 +932,50 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
     );
   });
 
-  test("A: FTS stalled 5000 ms inside the worker: A answers within budget + grace, B (sent at t=1000) is stamped on arrival and answers within its own budget + grace; both counted", async () => {
-    const D = 2000;
+  test("A: FTS stalled 5000 ms inside the worker: A is cut there, B (sent at t=1000) is stamped on arrival while A's stall is on and is cut in its own FTS; both counted", async () => {
+    // The clock starts with each request's own FTS, and there is no grace answer (vn4rz.37). Timed from
+    // arrival, A had 1000 ms to build its cut reply: past that A was answered by the grace backstop, and B,
+    // sent 1000 ms after A, had spent its budget in the queue and never started. That a budget counts from
+    // arrival is B6's to prove; this test proves that the arrival is stamped while FTS is stalled.
     await withServe(
       {
-        CLAWMEM_QUERY_BUDGET_MS: String(D),
+        CLAWMEM_QUERY_BUDGET_MS: "2000",
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "fts",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS: "5000",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH: "cutoffprobe",
+        ...NO_GRACE,
       },
       async (s) => {
         const t0 = performance.now();
         const a = s.post(Q_RERANK);
         await sleep(1000);
         const bSentAt = performance.now() - t0;
-        const b = await s.post(Q_RERANK);
+        const bReply = s.post(Q_RERANK);
+        // B has reached the serve once later requests are answered, one after the other, however slow the host is.
+        for (let i = 0; i < 3; i++) await s.health();
+        const bThereAt = performance.now() - t0;
+        const b = await bReply;
         const ra = await a;
-        const [, bTiming] = await s.timings();
-        // The serve's own reading: B's pipeline started (right after A's) this long after B arrived.
-        // That is about A's end minus B's send time. A stamp made late by 1300 ms (or by a blocked
-        // main thread) would read 1300 ms less, so it cannot pass this.
-        const expectedElapsed = ra.ms - bSentAt;
-        // A late stamp reads about 0 here; a stamp on arrival reads about expectedElapsed. Half of it
-        // separates the two without caring how far the host stretched either side.
-        expect(bTiming!.counts.budget_elapsed_at_start_ms).toBeGreaterThanOrEqual(expectedElapsed / 2);
+        const timings = await s.timings();
+        expect(timings.length).toBe(2);
+        const [tA, tB] = timings;
+        // The serve's own reading: B's pipeline started (right after A's) this long after B arrived. A's
+        // FTS ended this long after A arrived, so B waited at least that minus the moment B was there. A
+        // stamp made late (after the stall, or at B's turn) reads about 0. A slow host only makes the
+        // expected wait shorter; half of it separates the two.
+        const aFtsEnd = tA!.counts.query_queue_wait_ms! + (tA!.stages.fts!.start_ms - tA!.startup_ms) + tA!.stages.fts!.ms;
+        expect(tB!.counts.query_queue_wait_ms).toBeGreaterThanOrEqual((aFtsEnd - bThereAt) / 2);
         expect(bSentAt).toBeGreaterThanOrEqual(900); // B really was sent while A's stall was on
-        // The bug: FTS on the main thread cannot be cut, so A answers at the grace backstop with
-        // fts_cut 0 and B, read only after the stall, starts its clock late. Both are asserted below
+        // The bug: FTS on the main thread cannot be cut, so A answers after the whole stall with
+        // fts_cut 0 and B, read only after the stall, starts its clock late. Both are asserted
         // as counts; latency is telemetry (ADR-0213).
-        console.error(`[A] A ${Math.round(ra.ms)} ms, B ${Math.round(b.ms)} ms (sent at ${Math.round(bSentAt)} ms)`);
+        console.error(`[A] A ${Math.round(ra.ms)} ms, B ${Math.round(b.ms)} ms (sent at ${Math.round(bSentAt)} ms, there at ${Math.round(bThereAt)} ms, waited ${tB!.counts.query_queue_wait_ms} ms)`);
         expect(ra.status).toBe(200);
         expect(b.status).toBe(200);
-        // B's budget counts from its arrival at t=1000: it ends near t=3000, not near t=7000.
         for (const r of [ra, b]) {
           expect(r.body.degraded).toBe(true);
           expect(r.body.degraded_reason).toBe("query_budget_expired");
         }
-        const timings = await s.timings();
-        expect(timings.length).toBe(2);
         for (const t of timings) {
           expect(t.counts.query_budget_expired).toBe(1);
           expect(t.counts.fts_cut).toBe(1);
@@ -947,10 +988,13 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
   test("L: an expansion lex leg runs in the FTS worker under the budget: a stalled lex leg is cut, counted, and the reply keeps the vector hits", async () => {
     // Only the lex leg's text carries the stall match, so the original query's FTS is fast. The
     // seam stalls inside the worker alone: a lex leg on the main thread would never stall, and
-    // fts_cut would stay 0.
+    // fts_cut would stay 0. The clock starts when the original vector leg has its hits (vn4rz.37): timed
+    // from arrival, a cold serve on a slow host spent the budget before the original legs had answered.
     await withServe(
       {
         CLAWMEM_QUERY_BUDGET_MS: "3000",
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec_leg",
+        ...NO_GRACE,
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS: "9000",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH: "lexstall",
       },
@@ -963,6 +1007,7 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
         expect(hitsOf(r.body).length).toBeGreaterThan(0); // the original query's legs answered
         const [t] = await s.timings();
         expect(t!.counts.lex_legs).toBe(1);
+        expect(t!.counts.vec_legs).toBe(1);
         expect(t!.counts.fts_cut).toBe(1);
         expect(t!.counts.query_budget_expired).toBe(1);
       },
@@ -971,16 +1016,21 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
 
   test("S: FTS shed at the worker cap with budget left is degraded and counted, and the vector stage still answers", async () => {
     // Three cut statements stay running in abandoned threads (the cap), so the next request is shed.
+    // The clock starts when the original vector leg is done (vn4rz.37), so the three cuts land in the
+    // stalled lex leg and the vector stage of the shed request has no limit to beat: timed from
+    // arrival, that stage had to finish within the budget, and on a slow host it did not.
     await withServe(
       {
-        CLAWMEM_QUERY_BUDGET_MS: "2500",
+        CLAWMEM_QUERY_BUDGET_MS: "1000",
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "vec_leg",
         CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MS: "30000",
-        CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH: "cutoffprobe",
+        CLAWMEM_QUERY_BUDGET_TEST_FTS_STALL_MATCH: "lexstall",
+        ...NO_GRACE,
       },
       async (s) => {
         await s.post(Q_OK); // warm: store, vector worker
         for (let i = 0; i < 3; i++) {
-          const cut = await s.post(Q_RERANK);
+          const cut = await s.post(Q_LEX);
           expect(cut.body.degraded_reason).toBe("query_budget_expired");
         }
         const r = await s.post(Q_OK);
@@ -1172,9 +1222,12 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
   test("W3: a cache write that carries the request past its budget flags query_budget_expired and counts the stalled write", async () => {
     // The seam blocks inside the guarded write alone, so only that write can end the budget. The budget
     // is wide because at load 27 a 1500 ms one ran out in FTS first: degraded, correctly, with no hits.
+    // Its clock starts with rerank (vn4rz.37), so only the fake's answer lies between it and the write.
     await withServe(
       {
         CLAWMEM_QUERY_BUDGET_MS: BUDGET(6000),
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank",
+        ...NO_GRACE,
         CLAWMEM_QUERY_BUDGET_TEST_CACHE_WRITE_STALL_MS: "7000",
       },
       async (s) => {
@@ -1197,11 +1250,13 @@ describe("clawmem serve POST /query under CLAWMEM_QUERY_BUDGET_MS", () => {
   test("G: a request held past budget + grace by dispose answers once, with its hits and one labelled row", async () => {
     // vn4rz.136: this answered hits: [] and wrote two rows, one falsely unstarted and one healthy.
     // The wait outlasts the stall, because a pipeline row can only appear after dispose ends.
+    // The clock starts with rerank (vn4rz.37): from arrival, a cold serve had to build its hits by then.
     const budgetMs = 3000;
     const stallMs = 8000;
     await withServe(
       {
         CLAWMEM_QUERY_BUDGET_MS: String(budgetMs),
+        CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE: "rerank",
         CLAWMEM_QUERY_BUDGET_TEST_DISPOSE_STALL_MS: String(stallMs),
       },
       async (s) => {

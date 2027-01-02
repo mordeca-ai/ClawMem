@@ -10,7 +10,7 @@
  * run_key collision; and the production Stop-handler call-site lock under
  * off / shadow / on.
  */
-import { describe, test, expect, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach, setDefaultTimeout, setSystemTime } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -664,7 +664,10 @@ describe("decisionExtractor boundary (off / shadow / on)", () => {
     // sit below the 3000ms floor and must never start. The dedup embedding may
     // run legitimately (a ~1s deterministic margin remains before its absolute
     // deadline) and is told apart by its formatted input.
+    // The clock stands still and only the extraction moves it, by 2600 ms (vn4rz.37): on the real one a
+    // slow host spent the 600 ms above the floor before the extraction, which was then skipped too.
     process.env.CLAWMEM_STOP_BUDGET_MS = "5600";
+    const startedAt = Date.now();
     const base = fakeHandlerLlm();
     const embedTexts: string[] = [];
     setDefaultLlamaCpp({
@@ -675,7 +678,7 @@ describe("decisionExtractor boundary (off / shadow / on)", () => {
       },
       generate: async (prompt: string) => {
         if (prompt.includes("--- TRANSCRIPT ---")) {
-          await new Promise(resolve => setTimeout(resolve, 2_600));
+          setSystemTime(new Date(startedAt + 2_600));
         }
         return base.generate(prompt);
       },
@@ -699,7 +702,13 @@ describe("decisionExtractor boundary (off / shadow / on)", () => {
       canonicalDocId("_clawmem", "decisions/2026-08-01-othersess.md"),
     );
 
-    await drive();
+    setSystemTime(new Date(startedAt));
+    try {
+      await drive();
+      expect(Date.now()).toBe(startedAt + 2_600); // the extraction ran, and nothing else took time
+    } finally {
+      setSystemTime();
+    }
 
     const causalRuns = runRows();
     expect(causalRuns).toHaveLength(1);

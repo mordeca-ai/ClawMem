@@ -119,6 +119,14 @@ d("pg retrieve against the live cluster", () => {
     };
   }
 
+  /**
+   * The live reranked search on a clock that stands still (vn4rz.37), through its own `now` option. The
+   * command line takes no "no deadline", and with 5000 ms or the 1500 ms default a slow host lost an arm.
+   */
+  const stillClock: Partial<RetrieveDeps> = {
+    searchReranked: (c, query, opts) => pgSearchRerankedDetailed(c, query, { ...opts, now: () => 0 }),
+  };
+
   async function run(argv: string[], deps = liveDeps()) {
     const lines: string[] = [];
     const code = await retrieveCli(argv, deps, { stdout: s => lines.push(s) });
@@ -161,7 +169,7 @@ d("pg retrieve against the live cluster", () => {
     const before = rerankCalls;
     const { code, out } = await run([
       "--mode", "query", "--query", "zebrafish", "--collection", "research", "--deadline-ms", "5000",
-    ]);
+    ], liveDeps(stillClock));
     expect(code).toBe(EXIT_OK);
     expect(out.error).toBeNull();
     expect(rerankCalls).toBe(before + 1);
@@ -175,7 +183,8 @@ d("pg retrieve against the live cluster", () => {
 
   it("query --no-rerank: live hybrid only, skipped-no-reranker, reranker untouched", async () => {
     const before = rerankCalls;
-    const { code, out } = await run(["--mode", "query", "--query", "zebrafish", "--collection", "research", "--no-rerank"]);
+    const { code, out } = await run(["--mode", "query", "--query", "zebrafish", "--collection", "research", "--no-rerank"],
+      liveDeps(stillClock));
     expect(code).toBe(EXIT_OK);
     expect(rerankCalls).toBe(before);
     expect(out.rerankStatus).toBe("skipped-no-reranker");

@@ -54,6 +54,32 @@ function startHangingServer(): HangingServer {
   };
 }
 
+/**
+ * AbortSignal.timeout for the tests that count connections (vn4rz.37): it still waits its real time, and
+ * then for a connection made since. With the plain timer a slow host aborted the fetch before the fixture
+ * had counted its connection. AC1 keeps the real one.
+ */
+function timeoutAfterConnection(hung: HangingServer): { restore: () => void } {
+  const real = AbortSignal.timeout;
+  let over = false;
+  AbortSignal.timeout = (ms: number) => {
+    const c = new AbortController();
+    const before = hung.connectionCount();
+    void (async () => {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      while (!over && hung.connectionCount() === before) await new Promise((resolve) => setTimeout(resolve, 5));
+      c.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    })();
+    return c.signal;
+  };
+  return {
+    restore: () => {
+      over = true;
+      AbortSignal.timeout = real;
+    },
+  };
+}
+
 const originalNoLocalModels = process.env.CLAWMEM_NO_LOCAL_MODELS;
 
 describe("remote embed fetch timeout (1d1fn)", () => {
@@ -99,6 +125,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
     async () => {
       process.env.CLAWMEM_NO_LOCAL_MODELS = "true";
       const hung = startHangingServer();
+      const deadline = timeoutAfterConnection(hung);
       try {
         const llm = new LlamaCpp({
           remoteEmbedUrl: hung.url,
@@ -106,6 +133,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         });
 
         // First fragment eats the timeout; classified as cancellation, no cooldown.
+        // (Its deadline passes only once its connection is counted.)
         const first = await llm.embed("fragment 1");
         expect(first).toBeNull();
         const connectionsAfterFirst = hung.connectionCount();
@@ -122,6 +150,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         expect(elapsed).toBeGreaterThanOrEqual(250); // real attempt, cut by the deadline
         expect(hung.connectionCount()).toBeGreaterThan(connectionsAfterFirst); // new socket — no cooldown short-circuit
       } finally {
+        deadline.restore();
         hung.stop();
       }
     }
@@ -140,6 +169,21 @@ describe("remote embed fetch timeout (1d1fn)", () => {
           );
         },
       });
+      // The deadline is asked for and wired in, but it never passes (vn4rz.37): a control that has to
+      // answer within 300 ms measures the host.
+      const realTimeout = AbortSignal.timeout;
+      const deadlineOf = new Map<unknown, number>();
+      let wired: unknown;
+      const realFetch = globalThis.fetch;
+      AbortSignal.timeout = (ms: number) => {
+        const { signal } = new AbortController();
+        deadlineOf.set(signal, ms);
+        return signal;
+      };
+      globalThis.fetch = ((input: any, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/embeddings")) wired = init?.signal;
+        return realFetch(input, init);
+      }) as typeof fetch;
       try {
         const llm = new LlamaCpp({
           remoteEmbedUrl: `http://127.0.0.1:${healthy.port}`,
@@ -149,7 +193,10 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         const result = await llm.embed("healthy fragment");
         expect(result).not.toBeNull();
         expect(result?.embedding).toEqual([0.1, 0.2, 0.3]);
+        expect(deadlineOf.get(wired)).toBe(300); // the embed request carried the configured deadline
       } finally {
+        AbortSignal.timeout = realTimeout;
+        globalThis.fetch = realFetch;
         healthy.stop(true);
       }
     }
@@ -160,6 +207,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
     async () => {
       process.env.CLAWMEM_NO_LOCAL_MODELS = "true";
       const hung = startHangingServer();
+      const deadline = timeoutAfterConnection(hung);
       try {
         const llm = new LlamaCpp({
           remoteEmbedUrl: hung.url,
@@ -182,6 +230,7 @@ describe("remote embed fetch timeout (1d1fn)", () => {
         expect(results2).toEqual([null, null]);
         expect(hung.connectionCount()).toBe(connectionsAfterFirst); // no new socket, so no remote timeout waited
       } finally {
+        deadline.restore();
         hung.stop();
       }
     }

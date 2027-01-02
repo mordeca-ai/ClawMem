@@ -191,8 +191,9 @@ export class FtsLegs {
 
   /**
    * Run `searchFTS(query, limit, undefined, collections)` in a worker, giving up after `budgetMs`.
+   * `leaveOut` carries the closed collections the caller read; the worker leaves them out too.
    * Never rejects. "shed" means nothing was started: the cap is reached and none of the live
-   * workers is free.
+   * workers is free. `onExpiry` hands out the same cut as a call, for the test-deferred budget clock.
    */
   async search(
     dbPath: string,
@@ -200,6 +201,8 @@ export class FtsLegs {
     limit: number,
     collections: string[] | undefined,
     budgetMs: number,
+    onExpiry?: (expire: () => void) => void,
+    leaveOut?: string[],
   ): Promise<FtsOutcome> {
     if (this.closed) return { status: "failed", error: new Error("FTS workers closed") };
     if (budgetMs <= 0) return { status: "expired" };
@@ -215,9 +218,17 @@ export class FtsLegs {
     const answer = new Promise<FtsOutcome>((resolve) => {
       mine.pending = { id, resolve };
       timer = setTimeout(() => resolve({ status: "expired" }), budgetMs);
+      onExpiry?.(() => resolve({ status: "expired" }));
     });
     try {
-      mine.worker.postMessage({ id, dbPath, query, limit, collections });
+      mine.worker.postMessage({
+        id,
+        dbPath,
+        query,
+        limit,
+        collections,
+        ...(leaveOut?.length ? { leaveOut } : {}),
+      });
     } catch (e) {
       const p = mine.pending;
       mine.pending = undefined;

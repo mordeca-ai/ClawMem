@@ -20,6 +20,15 @@ See also: [../guides/inference-services.md](../guides/inference-services.md) (st
 | `CLAWMEM_LLM_NO_THINK` | enabled | Appends `/no_think` to remote LLM prompts (Qwen3 emits thinking tokens by default). Set `false` for standard OpenAI-compatible models that would treat `/no_think` as literal text. |
 | `CLAWMEM_NO_LOCAL_MODELS` | `false` | Blocks `node-llama-cpp` from auto-downloading GGUFs. Set `true` for remote-only setups to fail fast on unreachable endpoints. |
 
+**While yoshiie is lent out** (`src/model-hold.ts`): as long as the marker file `remote-off` exists, no embedding, language or rerank request leaves for yoshiie, whatever the addresses above say. The proxies on this host that pass requests on to it (ports 8091 to 8093) count as yoshiie. Such an address behaves like a server that is down, one line on stderr says why, and a search goes by its words. The marker is read at every request, so nothing needs a restart when it comes or goes (after it is gone, up to 60 seconds pass before a running process asks again). Only `clawmem serve` on 7438 and 7440, started by systemd, may still ask: the household's assistants use them.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `YOSHIIE_HOLD_MARKER` | `~/.local/state/master-harness/test-orchestrator-slots/remote-off` | The marker file. A missing folder or an unreadable marker counts as held. |
+| `CLAWMEM_MODEL_HOLD_ALSO` | (none) | More addresses to hold, as `host:port`, comma-separated. For tests. |
+
+**A trial needs two variables.** With another index (`INDEX_PATH` or `XDG_CACHE_HOME`) and no `CLAWMEM_CONFIG_DIR`, commands that change the settings (`collection add`, `context add`, ...) stop with an error: they would write into the live settings file.
+
 ## Cloud embedding
 
 Full provider matrix and behavior: [../guides/cloud-embedding.md](../guides/cloud-embedding.md).
@@ -104,6 +113,8 @@ ClawMem's mutation contract.
 | Variable | Default | Effect |
 |---|---|---|
 | `CLAWMEM_API_TOKEN` | (none) | When set, `clawmem serve` requires `Authorization: Bearer <token>` on all requests. Unset → open (localhost-only by default). |
+| `CLAWMEM_SERVE_ROUTES` | (none) | Comma-separated allowlist of the routes `clawmem serve` answers, for example `POST /query,GET /health`. Unset → every route. Set → any other request gets `403`. An empty value or an unknown route stops the start. See [route limit](rest-api.md#route-limit). |
+| `CLAWMEM_OPEN_COLLECTIONS` | (none) | Comma-separated [closed collections](cli.md#closed-collections) that this process may read. Set it only for a caller that decides for itself who may read the text. An unknown name gives a warning. |
 | `CLAWMEM_SERVE_PORT` | `7438` | REST API port read by the **Hermes plugin** (to launch/connect to `clawmem serve`). Manual `clawmem serve` takes `--port` instead — it does not read this env var. |
 | `CLAWMEM_SERVE_MODE` | `external` | Hermes plugin serve mode: `external` (you run `clawmem serve`) or `managed` (the plugin starts/stops `serve`). |
 | `CLAWMEM_BIN` | (auto-detect on PATH) | Path to the `clawmem` binary, for the Hermes plugin when it is not on `PATH`. |

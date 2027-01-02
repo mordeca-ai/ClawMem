@@ -510,6 +510,8 @@ export interface FuseAndRerankOptions {
    * Unset preserves the CLI's historical behavior (degenerate scores are still blended).
    */
   degenerateFloor?: number;
+  /** Never call the reranker: fusion order, `reranked: false`, reason `skipped` (vn4rz.37). */
+  skipRerank?: boolean;
 }
 
 export interface FuseAndRerankResult {
@@ -519,7 +521,7 @@ export interface FuseAndRerankResult {
   blended: { file: string; score: number }[];
   /** True only when the reranker returned usable scores for the candidate pool. */
   reranked: boolean;
-  /** Why rerank did not apply (`error: ...`, `degenerate`, `no-candidates`). */
+  /** Why rerank did not apply (`error: ...`, `degenerate`, `no-candidates`, `skipped`). */
   fallbackReason?: string;
 }
 
@@ -548,6 +550,7 @@ export async function fuseAndRerank(
   if (candidates.length === 0) {
     return { candidates, blended: [], reranked: false, fallbackReason: "no-candidates" };
   }
+  if (opts.skipRerank) return { candidates, blended: fusionOrder(), reranked: false, fallbackReason: "skipped" };
 
   let scores: { file: string; score: number }[];
   try {

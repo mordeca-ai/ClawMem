@@ -44,6 +44,7 @@ import { pgSearchHybridDetailed, type PgHybridArms } from "../../src/pg/search-h
 import {
   pgSearchReranked,
   pgSearchRerankedDetailed,
+  DEFAULT_PG_RERANK_DEADLINE_MS,
   PG_RERANK_MIN_BUDGET_MS,
   type PgReranker,
   type PgRerankStatus,
@@ -161,22 +162,29 @@ d("PG reranked read path", () => {
     }
   }
 
-  const reranked = (query: string, opts: Record<string, unknown> = {}) =>
-    withSchema(c => pgSearchRerankedDetailed(c, query, { collections: "research", embedder, ...opts }));
-
   /**
-   * The status a deadline under PG_RERANK_MIN_BUDGET_MS must produce, from the arms this call
-   * actually got (master-harness-r4qjk.794). That deadline also bounds each arm, and on a loaded
-   * host an arm can lose to it: a vec-only answer carries no bodies, and no-text outranks budget.
-   * So the expectation is a function of the observed fusion, never of how fast the host was.
+   * The call on a clock that stands still (vn4rz.37): the whole deadline is there for each arm and for
+   * the rerank. On the real clock two live arms had to beat the 1500 ms default, which only this
+   * host's speed decides. Postgres still gets its normal statement bounds. The tests about the
+   * deadline move the clock themselves.
    */
-  const underFloorStatus = (hybrid: { arms: string; candidates: { body?: string }[] }) => {
-    if (hybrid.arms !== "vec+fts") {
-      console.error(`[pg-search-reranked] deadline under the floor lost an arm: arms=${hybrid.arms}`);
-    }
-    const texts = hybrid.candidates.map(r => r.body ?? "");
-    return texts.length === 0 || texts.every(t => t.length === 0) ? "skipped-no-text" : "skipped-budget";
-  };
+  const stillClock = () => 0;
+  const reranked = (query: string, opts: Record<string, unknown> = {}) =>
+    withSchema(c => pgSearchRerankedDetailed(c, query, { collections: "research", embedder, now: stillClock, ...opts }));
+
+  /** As `reranked`, but `leftMs` of the default deadline are left when the lexical arm has answered. */
+  const rerankedWithLeft = (leftMs: number, query: string, opts: Record<string, unknown> = {}) =>
+    withSchema((c) => {
+      let clock = 0;
+      const late: PgQueryable = {
+        async query(text: string, values?: unknown[]) {
+          const answer = await c.query(text, values);
+          if (text.includes("ts_rank_cd")) clock = DEFAULT_PG_RERANK_DEADLINE_MS - leftMs;
+          return answer as never;
+        },
+      };
+      return pgSearchRerankedDetailed(late, query, { collections: "research", embedder, now: () => clock, ...opts });
+    });
 
   // =========================================================================
   // CONTROL: the live fused order this slice is re-ordering
@@ -239,15 +247,17 @@ d("PG reranked read path", () => {
       { status: "skipped-no-text", query: "zebrafish",
         opts: { collections: "hollow", reranker: reversing().reranker } },
       { status: "skipped-budget", query: "zebrafish",
-        opts: { reranker: reversing().reranker, deadlineMs: PG_RERANK_MIN_BUDGET_MS - 1 } },
+        opts: { reranker: reversing().reranker } },
       { status: "degenerate", query: "zebrafish",
         opts: { reranker: recording(() => 1e-11).reranker } },
       { status: "failed", query: "zebrafish",
         opts: { reranker: recording(() => 1, { throws: new Error("live rerank refused") }).reranker } },
     ];
     for (const { status, query, opts } of cases) {
-      const out = await reranked(query, opts);
-      expect(out.rerank).toBe(status === "skipped-budget" ? underFloorStatus(out.hybrid) : status);
+      const out = status === "skipped-budget"
+        ? await rerankedWithLeft(PG_RERANK_MIN_BUDGET_MS - 1, query, opts)
+        : await reranked(query, opts);
+      expect(out.rerank).toBe(status);
       expect(out.results.map(r => r.filepath)).toEqual(out.hybrid.results.map(r => r.filepath));
       expect(out.results).toBe(out.hybrid.results);
     }
@@ -266,31 +276,45 @@ d("PG reranked read path", () => {
   });
 
   it("LIVE skipped-budget: the reranker's call count is ZERO and the rerank is skipped on budget", async () => {
+    // One millisecond under the floor is left after both arms. As a real 249 ms deadline (r4qjk.794) it
+    // bounded the arms too, and a slow host lost one of them, or both (vn4rz.37).
     const rr = reversing();
-    const deadlineMs = PG_RERANK_MIN_BUDGET_MS - 1;
-    const out = await reranked("zebrafish", { reranker: rr.reranker, deadlineMs });
-    // Both arms in: skipped-budget over all 3 documents. An arm lost to the same deadline (r4qjk.794):
-    // the status the surviving candidates call for, and the count of what this call fused.
-    expect(out.rerank).toBe(underFloorStatus(out.hybrid));
-    if (out.hybrid.arms === "vec+fts") expect(out.rerank).toBe("skipped-budget");
+    const out = await rerankedWithLeft(PG_RERANK_MIN_BUDGET_MS - 1, "zebrafish", { reranker: rr.reranker });
+    expect(out.hybrid.arms).toBe("vec+fts");
+    expect(out.rerank).toBe("skipped-budget");
     expect(rr.calls).toHaveLength(0);
-    expect(out.hybrid.candidates.length).toBeGreaterThan(0);
-    expect(out.candidateCount).toBe(out.hybrid.arms === "vec+fts" ? 3 : out.hybrid.candidates.length);
-    console.error(`[pg-search-reranked] skipped-budget call took ${Math.round(out.timings.totalMs)} ms (deadline ${deadlineMs} ms)`);
+    expect(out.candidateCount).toBe(3);
+    // The control: with exactly the floor left the same call does rerank.
+    const atFloor = await rerankedWithLeft(PG_RERANK_MIN_BUDGET_MS, "zebrafish", { reranker: rr.reranker });
+    expect(atFloor.rerank).toBe("applied");
+    expect(rr.calls).toHaveLength(1);
   });
 
   it("LIVE budget DECREMENTS: the reranker receives less than the full deadline", async () => {
     const rr = reversing();
     const deadlineMs = 5000;
-    const out = await reranked("zebrafish", { reranker: rr.reranker, deadlineMs });
+    // Every live statement costs 10 ms on this clock (vn4rz.37), so what the two arms cost is exact and
+    // the same on any host.
+    let clock = 0;
+    const out = await withSchema((c) => {
+      const costly: PgQueryable = {
+        async query(text: string, values?: unknown[]) {
+          const answer = await c.query(text, values);
+          clock += 10;
+          return answer as never;
+        },
+      };
+      return pgSearchRerankedDetailed(costly, "zebrafish", {
+        collections: "research", embedder, reranker: rr.reranker, deadlineMs, now: () => clock,
+      });
+    });
     expect(out.rerank).toBe("applied");
     const handed = rr.calls[0]!.timeoutMs!;
     expect(handed).toBeLessThan(deadlineMs);
-    expect(handed).toBeLessThanOrEqual(deadlineMs - out.timings.hybridMs + 1);
-    // The live two-arm retrieval genuinely costs something, so the remainder is
-    // measurably smaller than the deadline — this is the additive budget the
-    // parity run needs to READ.
+    // The live two-arm retrieval costs something, and the reranker is handed exactly the remainder —
+    // this is the additive budget the parity run needs to READ.
     expect(out.timings.hybridMs).toBeGreaterThan(0);
+    expect(handed).toBe(deadlineMs - out.timings.hybridMs);
   });
 
   // =========================================================================
@@ -313,6 +337,27 @@ d("PG reranked read path", () => {
     };
   }
 
+  /**
+   * The 5 s vec leg on a clock that only two statements move (vn4rz.37): the model fence costs 100 ms, and
+   * when the leg ends it reads `endsAt`. What bounds the leg is still the real statement_timeout it was
+   * handed; the clock only keeps the host's own delays from spending the budget before it.
+   */
+  function cutAnnClient(c: pg.PoolClient, seen: string[], endsAt: number) {
+    let clock = 0;
+    const real = slowAnnClient(c, 5, seen);
+    const client: PgQueryable = {
+      async query(text: string, values?: unknown[]) {
+        try {
+          return (await real.query(text, values)) as never;
+        } finally {
+          if (text.includes("SELECT DISTINCT model")) clock = 100;
+          if (text.includes("<=>")) clock = endsAt;
+        }
+      },
+    };
+    return { client, now: () => clock };
+  }
+
   const stmtBounds = (seen: string[]) =>
     seen.flatMap((t) => {
       const m = /^SET LOCAL statement_timeout = (\d+)$/.exec(t);
@@ -322,17 +367,20 @@ d("PG reranked read path", () => {
   it("LIVE A4: a vec leg that would sleep 5 s is cancelled at the REMAINING budget; the call lands inside deadline + epsilon, degraded not thrown", async () => {
     const seen: string[] = [];
     const deadlineMs = 600;
-    const out = await withSchema((c) =>
-      pgSearchRerankedDetailed(slowAnnClient(c, 5, seen), "zebrafish", {
+    const t0 = performance.now();
+    const out = await withSchema((c) => {
+      const { client, now } = cutAnnClient(c, seen, deadlineMs);
+      return pgSearchRerankedDetailed(client, "zebrafish", {
         collections: "research",
         embedder,
         reranker: reversing().reranker,
         deadlineMs,
-      }),
-    );
+        now,
+      });
+    });
     // No latency bound (ADR-0213): the clamp is proved below by the statement bounds the vec leg
     // was issued with, which sit at or under the remaining budget, not the 1200 ms default.
-    console.error(`[pg-search-reranked] A4 5 s vec leg degraded after ${Math.round(out.timings.totalMs)} ms (deadline ${deadlineMs} ms)`);
+    console.error(`[pg-search-reranked] A4 5 s vec leg degraded after ${Math.round(performance.now() - t0)} ms (deadline ${deadlineMs} ms)`);
     expect(out.hybrid.degraded).toBe(true);
     expect(out.hybrid.arms).toBe("none");
     // The vec ANN leg was cancelled by its CLAMPED server-side bound…
@@ -348,47 +396,57 @@ d("PG reranked read path", () => {
     });
     expect(seen.some((t) => t.includes("numnode") || t.includes("ts_rank_cd"))).toBe(false);
     const bounds = stmtBounds(seen);
-    expect(bounds.every((n) => n > 0 && n <= deadlineMs)).toBe(true);
-    expect(bounds).not.toContain(0);
+    // The fence has the whole deadline, the 5 s scan only what the fence left of it.
+    expect(bounds).toEqual([deadlineMs, deadlineMs - 100]);
   });
 
   it("LIVE A4: a slow-but-COMPLETING vec leg leaves the fts arm only what remains", async () => {
+    // The vec leg takes 3900 of 5000 ms on an injected clock that nothing else moves. With a real
+    // pause and a real 1000 ms deadline a loaded host spent the rest itself, and the fts arm was
+    // lost (vec-only at 1738 ms, master-harness-vn4rz.37). Postgres still gets its normal bounds.
     const seen: string[] = [];
-    const deadlineMs = 1000;
-    const out = await withSchema((c) =>
-      pgSearchRerankedDetailed(slowAnnClient(c, 0.3, seen), "zebrafish", {
+    let clock = 0;
+    const deadlineMs = 5000;
+    const out = await withSchema((c) => {
+      const real = slowAnnClient(c, 0, seen);
+      const slow: typeof real = {
+        async query(text: string, values?: unknown[]) {
+          const answer = await real.query(text, values);
+          if (text.includes("<=>")) clock = 3900;
+          return answer as never;
+        },
+      };
+      return pgSearchRerankedDetailed(slow, "zebrafish", {
         collections: "research",
         embedder,
         deadlineMs,
-      }),
-    );
+        now: () => clock,
+      });
+    });
     expect(out.hybrid.arms).toBe("vec+fts");
-    console.error(`[pg-search-reranked] A4 slow-but-completing took ${Math.round(out.timings.totalMs)} ms (deadline ${deadlineMs} ms)`);
     const lastVec = seen.reduce((acc, t, i) => (t.includes("<=>") ? i : acc), -1);
-    const ftsBounds = stmtBounds(seen.slice(lastVec + 1));
-    expect(ftsBounds).toHaveLength(1);
-    // Not the 1200 ms default: at most the deadline minus the 300 ms sleep.
-    expect(ftsBounds[0]!).toBeLessThanOrEqual(deadlineMs - 300);
-    expect(ftsBounds[0]!).toBeGreaterThan(0);
+    expect(lastVec).toBeGreaterThanOrEqual(0);
+    // What the vec leg left over, not the 1200 ms default.
+    expect(stmtBounds(seen.slice(lastVec + 1))).toEqual([1100]);
   });
 
   it("LIVE A4: the hybrid itself honours deadlineAt against a 5 s vec leg (no throw)", async () => {
     const seen: string[] = [];
     const t0 = performance.now();
-    const out = await withSchema((c) =>
-      pgSearchHybridDetailed(slowAnnClient(c, 5, seen), "zebrafish", {
+    const out = await withSchema((c) => {
+      const { client, now } = cutAnnClient(c, seen, 400);
+      return pgSearchHybridDetailed(client, "zebrafish", {
         collections: "research",
         embedder,
-        deadlineAt: performance.now() + 400,
-      }),
-    );
+        deadlineAt: 400,
+        now,
+      });
+    });
     console.error(`[pg-search-reranked] A4 hybrid deadlineAt answered after ${Math.round(performance.now() - t0)} ms (400 ms ahead)`);
     expect(out.degraded).toBe(true);
     expect(out.armFailures.map((f) => f.arm)).toEqual(["vec", "fts"]);
     // The 5 s vec leg was held to what remained of the 400 ms, not the default statement bound.
-    const bounds = stmtBounds(seen);
-    expect(bounds.length).toBeGreaterThan(0);
-    expect(bounds.every((n) => n > 0 && n <= 400)).toBe(true);
+    expect(stmtBounds(seen)).toEqual([400, 300]);
   });
 
   // =========================================================================
@@ -422,7 +480,7 @@ d("PG reranked read path", () => {
 
   it("the bare wrapper returns the same live reranked ordering", async () => {
     const bare = await withSchema(c => pgSearchReranked(c, "zebrafish", {
-      collections: "research", embedder, reranker: reversing().reranker,
+      collections: "research", embedder, reranker: reversing().reranker, now: stillClock,
     }));
     const detailed = await reranked("zebrafish", { reranker: reversing().reranker });
     expect(pathsOf(bare)).toEqual(pathsOf(detailed.results));

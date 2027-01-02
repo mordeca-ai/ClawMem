@@ -28,6 +28,7 @@ import {
   type ScoredResult,
 } from "../memory.ts";
 import { enrichResults } from "../search-utils.ts";
+import { leftOutOf } from "../closed-collections.ts";
 import { sanitizeSnippet } from "../promptguard.ts";
 import { shouldSkipRetrieval, hasForceRetrieveIntent, isRetrievedNoise } from "../retrieval-gate.ts";
 import { MAX_QUERY_LENGTH } from "../limits.ts";
@@ -607,7 +608,9 @@ export async function contextSurfacing(
   // budget-too-small case returns the baseline `vaultInner` unchanged
   // (byte-identical pre-§11.1 output).
   let vaultInnerWithFacts = vaultInner;
-  if (profile.factsTokens > 0) {
+  // Closed collections (4k2sd.2): a triple is text taken from a document, so none is shown while
+  // anything is closed.
+  if (profile.factsTokens > 0 && leftOutOf(store.db).length === 0) {
     try {
       const entities = extractPromptEntities(prompt, store.db, "default");
       if (entities.length > 0) {

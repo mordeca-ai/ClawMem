@@ -142,6 +142,11 @@ export class QueryBudget {
     if (!this.clockRunning()) this.clockStartListeners.push(listener);
   }
 
+  /** Runs `spent` when a test-deferred clock has started and run out; never for a clock from arrival. */
+  onDeferredExpiry(spent: () => void): void {
+    this.onClockStart(() => setTimeout(spent, this.remainingMs()));
+  }
+
   /** Milliseconds since arrival, unclamped: how much of the budget the queue wait already took. */
   elapsedMs(): number {
     if (!this.clockRunning()) return 0;
@@ -215,7 +220,8 @@ export function queryBudgetTestStall(
  * Test seam (master-harness-r4qjk.794), a no-op unless set; nothing in production sets it.
  *
  *   CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE  the budget's clock starts when this stage starts
- *                                          ("rerank"), not at the request's arrival
+ *                                          ("fts", "vec", "rerank"), not at the request's arrival;
+ *                                          "vec_leg" is the end of the original query's vector leg
  *
  * A budget timed from arrival cuts whichever stage the host's speed puts at its end, so a test that
  * means to cut rerank raced every stage before it: under CPUQuota=15% a 2000 ms budget ran out
@@ -227,6 +233,17 @@ export function queryBudgetTestClockStage(
 ): string | null {
   const stage = env.CLAWMEM_QUERY_BUDGET_TEST_CLOCK_STAGE?.trim();
   return stage ? stage : null;
+}
+
+/**
+ * Test seam, a no-op unless CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS is a whole number of ms that a timer
+ * can hold: the grace instead of QUERY_BUDGET_GRACE_MS. The largest one means no grace answer at
+ * all, so a test of the pipeline's own cut does not depend on how fast the host builds the reply.
+ */
+export function queryBudgetTestGraceMs(
+  env: Record<string, string | undefined> = process.env,
+): number | undefined {
+  return queryBudgetMs({ CLAWMEM_QUERY_BUDGET_MS: env.CLAWMEM_QUERY_BUDGET_TEST_GRACE_MS }) || undefined;
 }
 
 /**

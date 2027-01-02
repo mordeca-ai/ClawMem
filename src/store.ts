@@ -46,6 +46,8 @@ import {
   type NamedCollection,
 } from "./collections.ts";
 import { getVaultPath } from "./config.ts";
+import { modelFetch } from "./model-hold.ts";
+import { leaveOutSql, leftOutOf, markedCollections, markOpen, markRenamed } from "./closed-collections.ts";
 import {
   queryBeadsList,
   formatBeadsIssueAsMarkdown,
@@ -1806,8 +1808,8 @@ export type Store = {
   toVirtualPath: (absolutePath: string) => string | null;
 
   // Search
-  searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }) => SearchResult[];
-  searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number) => Promise<SearchResult[]>;
+  searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }) => SearchResult[];
+  searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number, leaveOut?: string[]) => Promise<SearchResult[]>;
   searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => Promise<VecSearchDetailedResult>;
 
   // Query expansion & reranking
@@ -1867,7 +1869,7 @@ export type Store = {
   // SAME: Document metadata operations
   updateDocumentMeta: (docId: number, meta: { domain?: string; workstream?: string; description?: string; keywords?: string; tags?: string; content_type?: string; review_by?: string; confidence?: number; quality_score?: number; authored_at?: string | null }) => void;
   incrementAccessCount: (paths: string[]) => void;
-  getDocumentsByType: (contentType: string, limit?: number, opts?: { orderBy?: "operational" | "effective" }) => DocumentRow[];
+  getDocumentsByType: (contentType: string, limit?: number, opts?: DocumentsByTypeOpts) => DocumentRow[];
   getStaleDocuments: (beforeDate: string) => DocumentRow[];
   pinDocument: (collection: string, path: string, pinned: boolean) => void;
   snoozeDocument: (collection: string, path: string, until: string | null) => void;
@@ -1877,6 +1879,8 @@ export type Store = {
   markEmbedSynced: (hash: string, leaseGuard?: LeaseGuard, fragmentCount?: number) => void;
   /** Targeted re-embed (master-harness-5n0ew): put these hashes' active docs back on the worklist. */
   requeueEmbeds: (hashes: string[], leaseGuard?: LeaseGuard) => number;
+  returnEmbedAttempt: (hash: string, leaseGuard?: LeaseGuard) => void;
+  countGivenUpEmbeds: () => number;
   markEmbedFailed: (hash: string, error: string, leaseGuard?: LeaseGuard) => void;
   getEmbedStats: () => { pending: number; synced: number; failed: number };
 
@@ -2039,8 +2043,8 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     toVirtualPath: (absolutePath: string) => toVirtualPath(db, absolutePath),
 
     // Search
-    searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }) => searchFTS(db, query, limit, collectionId, collections, dateRange, excludeCollections, opts),
-    searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number) => searchVec(db, query, model, limit, collectionId, collections, dateRange, deadlineMs),
+    searchFTS: (query: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }) => searchFTS(db, query, limit, collectionId, collections, dateRange, excludeCollections, opts),
+    searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number, leaveOut?: string[]) => searchVec(db, query, model, limit, collectionId, collections, dateRange, deadlineMs, leaveOut),
     searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => searchVecDetailed(db, query, model, limit, opts),
 
     // Query expansion & reranking
@@ -2137,7 +2141,7 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     // SAME: Document metadata operations
     updateDocumentMeta: (docId: number, meta) => updateDocumentMetaFn(db, docId, meta),
     incrementAccessCount: (paths: string[]) => incrementAccessCountFn(db, paths),
-    getDocumentsByType: (contentType: string, limit?: number, opts?: { orderBy?: "operational" | "effective" }) => getDocumentsByTypeFn(db, contentType, limit, opts),
+    getDocumentsByType: (contentType: string, limit?: number, opts?: DocumentsByTypeOpts) => getDocumentsByTypeFn(db, contentType, limit, opts),
     getStaleDocuments: (beforeDate: string) => getStaleDocumentsFn(db, beforeDate),
     pinDocument: (collection: string, path: string, pinned: boolean) => pinDocumentFn(db, collection, path, pinned),
     snoozeDocument: (collection: string, path: string, until: string | null) => snoozeDocumentFn(db, collection, path, until),
@@ -2167,6 +2171,17 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
         db.prepare(`UPDATE documents SET embed_state = 'synced', embed_attempts = 0, embed_error = NULL WHERE hash = ? AND active = 1`).run(hash);
       }).immediate();
     },
+    returnEmbedAttempt: (hash: string, leaseGuard?: LeaseGuard) => {
+      // The endpoint went away, the text was never judged: undo exactly the one increment of
+      // markEmbedStart and leave the document on the worklist (master-harness-vn4rz.165).
+      db.transaction(() => {
+        assertLeaseHeld(db, leaseGuard);
+        db.prepare(`UPDATE documents SET embed_state = 'pending', embed_error = NULL, embed_attempts = MAX(COALESCE(embed_attempts, 0) - 1, 0) WHERE hash = ? AND active = 1`).run(hash);
+      }).immediate();
+    },
+    countGivenUpEmbeds: () => (db.prepare(
+      `SELECT COUNT(*) AS n FROM documents WHERE active = 1 AND ${EMBED_GIVEN_UP_SQL}`
+    ).get() as { n: number }).n,
     requeueEmbeds: (hashes: string[], leaseGuard?: LeaseGuard) => {
       // Lease-fenced like every other embed-state write: 'pending' + a fresh retry budget,
       // so getHashesNeedingFragments selects the doc and the per-(hash,seq) upsert replaces
@@ -4257,9 +4272,14 @@ export function listCollections(db: Database): { name: string; pwd: string; glob
  * Updates both YAML config and database documents table.
  */
 export function renameCollection(db: Database, oldName: string, newName: string): void {
+  // A closed collection stays closed under its new name: marked before its documents move.
+  markRenamed(db, oldName, newName);
   // Update all documents with the new collection name in database
   db.prepare(`UPDATE documents SET collection = ? WHERE collection = ?`)
     .run(newName, oldName);
+  // The old marker goes only when no document is left under any spelling of the old name.
+  const left = db.prepare(`SELECT 1 FROM documents WHERE collection = ? COLLATE NOCASE LIMIT 1`).get(oldName);
+  if (!left) markOpen(db, oldName);
 
   // Rename in YAML config
   collectionsRenameCollection(oldName, newName);
@@ -4528,6 +4548,8 @@ export type SearchFTSFilters = {
   dateRange?: { start: string; end: string };
   excludeCollections?: string[];
   observationsOnly?: boolean;
+  /** Closed collections, left out in any spelling (4k2sd.2). */
+  leaveOut?: string[];
 };
 
 /**
@@ -4535,7 +4557,7 @@ export type SearchFTSFilters = {
  * EXPLAIN QUERY PLAN the exact statement searchFTS runs (master-harness-b1q42.82).
  */
 export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: SearchFTSFilters = {}): { sql: string; params: (string | number)[] } {
-  const { collectionId, collections, dateRange, excludeCollections, observationsOnly } = filters;
+  const { collectionId, collections, dateRange, excludeCollections, observationsOnly, leaveOut } = filters;
   // WHY CROSS JOIN (master-harness-b1q42.82): with a selective-looking predicate on d
   // (e.g. d.collection IN (...) over a large collection), bun's bundled SQLite 3.51.x
   // planner picks `documents` as the OUTER loop via idx_documents_collection and re-runs
@@ -4586,6 +4608,9 @@ export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: Sear
     sql += ` AND d.collection NOT IN (${exPlaceholders})`;
     params.push(...excludeCollections);
   }
+  const closed = leaveOutSql("d.collection", leaveOut ?? []);
+  sql += closed.sql;
+  params.push(...closed.params);
 
   // WHY observation lane (v0.32.0): the structural predicate is applied IN the candidate
   // selection, so `limit` is satisfied with eligible observation documents by construction —
@@ -4602,12 +4627,14 @@ export function buildSearchFTSSql(ftsQuery: string, limit: number, filters: Sear
   return { sql, params };
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean }): SearchResult[] {
+export function searchFTS(db: Database, query: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, excludeCollections?: string[], opts?: { observationsOnly?: boolean; leaveOut?: string[] }): SearchResult[] {
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
 
   const unscoped = collectionId === undefined && (!collections || collections.length !== 1);
-  const { sql, params } = buildSearchFTSSql(ftsQuery, unscoped ? limit * 2 : limit, { collectionId, collections, dateRange, excludeCollections, observationsOnly: opts?.observationsOnly });
+  const closed = leftOutOf(db, namedCollections({ collectionId, collections }));
+  const leaveOut = [...new Set([...(opts?.leaveOut ?? []), ...closed])];
+  const { sql, params } = buildSearchFTSSql(ftsQuery, unscoped ? limit * 2 : limit, { collectionId, collections, dateRange, excludeCollections, observationsOnly: opts?.observationsOnly, leaveOut });
 
   const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; modified_at: string; bm25_score: number }[];
   const results = rows.map(row => {
@@ -4794,6 +4821,9 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
     WHERE cv.hash IN (${placeholders})
   `;
   const params: string[] = [...hashes];
+  const closed = leaveOutSql("d.collection", leftOutOf(db, namedCollections({ collectionId, collections })));
+  docSql += closed.sql;
+  params.push(...closed.params);
 
   if (collections && collections.length > 0) {
     const colPlaceholders = collections.map(() => '?').join(',');
@@ -4872,11 +4902,16 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
 // vn4rz.69: a collection / collectionId / dateRange scope routes through searchVecDetailed,
 // whose pre-filtered KNN fills `limit` in-scope docs. Post-filtering the global top limit*3
 // here returned ~1 doc for a small collection. The unscoped path below is unchanged.
-export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number): Promise<SearchResult[]> {
+export async function searchVec(db: Database, query: string, model: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadlineMs?: number, leaveOut?: string[]): Promise<SearchResult[]> {
+  const scope = withoutClosed(db, { collectionId, collections, dateRange, deadlineMs, leaveOut });
+  const fetchLimit = limit * 2;
+  if (scope.leaveOut?.length) {
+    // Same over-fetch and physical-path dedupe as the unscoped search it stands in for.
+    return uniquePhysicalResults((await searchVecDetailed(db, query, model, fetchLimit, scope)).results, limit);
+  }
   if (hasVecIncludeScope({ collectionId, collections, dateRange })) {
     return (await searchVecDetailed(db, query, model, limit, { collectionId, collections, dateRange, deadlineMs })).results;
   }
-  const fetchLimit = limit * 2;
   const vecResults = await searchVecMatch(db, query, model, fetchLimit, deadlineMs);
   return uniquePhysicalResults(
     hydrateVecResults(db, vecResults, fetchLimit, collectionId, collections, dateRange), limit,
@@ -4916,6 +4951,45 @@ export interface VecSearchDetailedOpts {
    * (path 'observations/%' + observation_type set) inside the hydration SQL, so the escalation
    * loop fills `limit` with eligible observations by construction. */
   observationsOnly?: boolean;
+  /** Closed collections to leave out (4k2sd.2): what the caller read, joined by withoutClosed()
+   * with what this index says now. Set only when no collection is named. */
+  leaveOut?: string[];
+  /** Fragments the scoped scan may hold in memory; above it vec0 scans the same scope. */
+  scopedScanMaxFragments?: number;
+}
+
+/** The collections a search names, in either spelling of the scope. */
+function namedCollections(opts: { collectionId?: number; collections?: string[] }): string[] | undefined {
+  if (opts.collections && opts.collections.length > 0) return opts.collections;
+  return opts.collectionId ? [String(opts.collectionId)] : undefined;
+}
+
+/**
+ * Limits of the scoped scan when it serves everything that is open (4k2sd.2), and only then. The
+ * scope is most of a vault, so both limits of a named scope would decline it: 91,040 open fragments
+ * in 105 of 563 chunks were measured, 3.3 s and 270 MiB once per query, then 0.2 to 2 s per leg. Above
+ * the fragment limit (~590 MiB at 768 dimensions) vec0 scans the same fragments, as exactly.
+ */
+const VEC_OPEN_SCAN_MAX_FRAGMENTS = 200_000;
+const VEC_OPEN_SCOPE_MAX = 2_000_000_000;
+
+/**
+ * `opts` with the closed collections of this index left out. The same object when nothing is closed,
+ * so that search keeps its path. Throws when a closed collection is named or the marker is unreadable.
+ */
+function withoutClosed(db: Database, opts: VecSearchDetailedOpts): VecSearchDetailedOpts {
+  const named = namedCollections(opts);
+  const closed = leftOutOf(db, named);
+  if (named) return opts;
+  const leaveOut = [...new Set([...(opts.leaveOut ?? []), ...closed])].sort();
+  if (leaveOut.length === 0) return opts;
+  return {
+    ...opts,
+    leaveOut,
+    prefilterMaxScope: opts.prefilterMaxScope ?? VEC_OPEN_SCOPE_MAX,
+    scopedScanMaxChunkFraction: opts.scopedScanMaxChunkFraction ?? 1,
+    scopedScanMaxFragments: opts.scopedScanMaxFragments ?? VEC_OPEN_SCAN_MAX_FRAGMENTS,
+  };
 }
 
 export interface VecSearchDetailedResult {
@@ -4992,13 +5066,15 @@ function buildVecDocFilterPredicates(opts: VecSearchDetailedOpts): { sql: string
   if (opts.observationsOnly) {
     sql += ` AND d.path LIKE 'observations/%' AND d.observation_type IS NOT NULL`;
   }
-  return { sql, params };
+  const closed = leaveOutSql("d.collection", opts.leaveOut ?? []);
+  return { sql: sql + closed.sql, params: [...params, ...closed.params] };
 }
 
 /** True when the caller narrows the candidate set by an INCLUDE scope (collections /
- * collectionId / dateRange). Exclusion and observationsOnly are handled separately. */
-function hasVecIncludeScope(opts: Pick<VecSearchDetailedOpts, "collectionId" | "collections" | "dateRange">): boolean {
-  return (!!opts.collections && opts.collections.length > 0) || !!opts.collectionId || !!opts.dateRange;
+ * collectionId / dateRange), or closed collections leave only the open ones as the scope.
+ * Exclusion and observationsOnly are handled separately. */
+function hasVecIncludeScope(opts: Pick<VecSearchDetailedOpts, "collectionId" | "collections" | "dateRange" | "leaveOut">): boolean {
+  return (!!opts.collections && opts.collections.length > 0) || !!opts.collectionId || !!opts.dateRange || !!opts.leaveOut?.length;
 }
 
 /** content.doc by hash, for the given hashes only (one indexed lookup each). */
@@ -5236,6 +5312,7 @@ function readVecScope(db: Database, opts: VecSearchDetailedOpts, maxScope: numbe
   const filter = buildVecDocFilterPredicates(opts);
   const scanOn = scopedScanEnabled() && canonicalVecTableDim(db) !== null;
   const fraction = opts.scopedScanMaxChunkFraction;
+  const planLimits = { maxChunkFraction: fraction, maxFragments: opts.scopedScanMaxFragments };
   const key = JSON.stringify([filter.sql, filter.params, maxScope, scanOn, fraction ?? null]);
   const cacheable = vecScopeCacheable(db);
   return withReadSnapshot(db, () => {
@@ -5271,7 +5348,7 @@ function readVecScope(db: Database, opts: VecSearchDetailedOpts, maxScope: numbe
       const frags = scopeFragments(entry.rows);
       let vectors = residentLookup(entry, frags);
       if (!vectors) {
-        vectors = loadScopedVectors(db, frags, { maxChunkFraction: fraction });
+        vectors = loadScopedVectors(db, frags, planLimits);
         // Same snapshot as the enumeration, so the slot's schema_version describes these bytes.
         if (vectors && entry.resident) {
           residentScopePut(entry.resident.key, entry.resident.schemaVersion, frags, vectors);
@@ -5302,6 +5379,7 @@ export async function prewarmScopedVecScan(
   workers: number
 ): Promise<boolean> {
   try {
+    opts = withoutClosed(db, opts);
     if (!hasVecIncludeScope(opts)) return false;
     if (workers <= 1 || !vecScopeCacheable(db)) return prepareScopedVecScan(db, opts, true);
     const entry = readVecScope(db, opts, opts.prefilterMaxScope ?? VEC_PREFILTER_MAX_SCOPE, false);
@@ -5313,7 +5391,7 @@ export async function prewarmScopedVecScan(
       entry.vectors = resident;
       return true;
     }
-    const plan = planScopedScan(db, frags, { maxChunkFraction: opts.scopedScanMaxChunkFraction });
+    const plan = planScopedScan(db, frags, { maxChunkFraction: opts.scopedScanMaxChunkFraction, maxFragments: opts.scopedScanMaxFragments });
     if (!plan) return false;
     const pending: Promise<void> = loadScopedVectorsParallel(dbPath, frags, plan, workers, readScopedMmapBytes())
       .then(sv => {
@@ -5340,14 +5418,48 @@ export async function prewarmScopedVecScan(
  */
 export function prepareScopedVecScan(db: Database, opts: VecSearchDetailedOpts, load: boolean): boolean {
   try {
+    opts = withoutClosed(db, opts);
     if (!hasVecIncludeScope(opts)) return false;
     const entry = readVecScope(db, opts, opts.prefilterMaxScope ?? VEC_PREFILTER_MAX_SCOPE, load && vecScopeCacheable(db));
     if (entry.overflow || entry.vectors === null) return false;
     if (entry.vectors) return true;
-    return planScopedScan(db, scopeFragments(entry.rows), { maxChunkFraction: opts.scopedScanMaxChunkFraction }) !== null;
+    return planScopedScan(db, scopeFragments(entry.rows), { maxChunkFraction: opts.scopedScanMaxChunkFraction, maxFragments: opts.scopedScanMaxFragments }) !== null;
   } catch {
     return false;
   }
+}
+
+/**
+ * vec0 over the open fragments, for the case the scoped scan declined (4k2sd.2). vec0 returns at most
+ * `kCap` fragments per scan and they can belong to a few long documents, so it scans again over the
+ * fragments of documents not found yet until `limit` documents are in or none is left. Each round's
+ * hits are the nearest that remained, so the top `limit` is exact. `cut`: the deadline ended it early.
+ */
+function matchOpenFragments(
+  db: Database,
+  embedding: Float32Array,
+  docsByFragment: Map<string, string[]>,
+  limit: number,
+  kCap: number,
+  deadlineMs?: number
+): { hits: { hash_seq: string; distance: number }[]; cut: boolean } {
+  const stmt = db.prepare(`
+    SELECT hash_seq, distance FROM vectors_vec
+    WHERE embedding MATCH ? AND k = ? AND hash_seq IN (SELECT value FROM json_each(?))
+  `);
+  const hits: { hash_seq: string; distance: number }[] = [];
+  const found = new Set<string>();
+  let ids = [...docsByFragment.keys()];
+  while (ids.length > 0) {
+    const k = Math.min(ids.length, kCap);
+    const round = stmt.all(embedding, k, JSON.stringify(ids)) as { hash_seq: string; distance: number }[];
+    hits.push(...round);
+    for (const hit of round) for (const doc of docsByFragment.get(hit.hash_seq) ?? []) found.add(doc);
+    if (found.size >= limit || round.length < k) break;
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) return { hits, cut: true };
+    ids = ids.filter(id => docsByFragment.get(id)!.some(doc => !found.has(doc)));
+  }
+  return { hits, cut: false };
 }
 
 function searchVecPrefiltered(
@@ -5386,6 +5498,8 @@ function searchVecPrefiltered(
     // bit-identical to vec0's and cover EVERY allowed fragment, so the result is exhaustive.
     raw = scanScopedVectors(scope.vectors, embedding, excludedDocs.size > 0 ? new Set(allowedIds) : undefined);
     capPreventedExhaustion = false;
+  } else if (opts.leaveOut?.length) {
+    ({ hits: raw, cut: capPreventedExhaustion } = matchOpenFragments(db, embedding, docsByFragment, limit, Math.min(hardCap, VEC_KNN_K_MAX), opts.deadlineMs));
   } else {
     // One vec0 scan. k covers every allowed fragment when the scope fits under the k limit
     // (exact and exhaustive); otherwise the k nearest in-scope fragments, which still yields
@@ -5455,6 +5569,7 @@ export function searchVecDetailedWithVector(
 
   assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
 
+  opts = withoutClosed(db, opts);
   const exclude = new Set(opts.excludeCollections ?? []);
   const hardCap = opts.escalationCap ?? VEC_ESCALATION_HARD_CAP;
 
@@ -5536,6 +5651,7 @@ export async function searchVecDetailed(
   limit: number = 20,
   opts: VecSearchDetailedOpts = {}
 ): Promise<VecSearchDetailedResult> {
+  withoutClosed(db, opts); // refuses a closed collection before its query text leaves the process
   const empty: VecSearchDetailedResult = { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0 };
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return empty;
@@ -5595,6 +5711,11 @@ export function getHashesForEmbedding(db: Database): { hash: string; body: strin
   `).all() as { hash: string; body: string; path: string }[];
 }
 
+/** Failed embeds in a row after which a document is left out of every later run. */
+export const MAX_EMBED_ATTEMPTS = 3;
+/** What getHashesNeedingFragments leaves out for good: no vectors, and no further try. */
+const EMBED_GIVEN_UP_SQL = `COALESCE(embed_attempts, 0) >= ${MAX_EMBED_ATTEMPTS} AND COALESCE(embed_state, 'pending') != 'synced'`;
+
 /**
  * Get all unique content hashes that need fragment-level embeddings.
  * Returns hashes that have no content_vectors row with fragment_type set.
@@ -5618,7 +5739,7 @@ export function getHashesNeedingFragments(db: Database): { hash: string; body: s
       LEFT JOIN content_vectors v ON dd.hash = v.hash AND v.fragment_type IS NOT NULL
       LEFT JOIN content_vectors v0 ON dd.hash = v0.hash AND v0.seq = 0
       WHERE dd.active = 1
-        AND COALESCE(dd.embed_attempts, 0) < 3
+        AND COALESCE(dd.embed_attempts, 0) < ${MAX_EMBED_ATTEMPTS}
         AND ((v.hash IS NULL OR v0.hash IS NULL) OR dd.embed_state IN ('pending', 'failed'))
       GROUP BY dd.hash
     ) g
@@ -6214,7 +6335,7 @@ export async function rerank(query: string, documents: { file: string; text: str
         // Process in batches of 4 to prevent VRAM exhaustion
         for (let i = 0; i < uncachedDocs.length; i += 4) {
           const batch = uncachedDocs.slice(i, i + 4);
-          const resp = await fetch(`${rerankUrl}/v1/rerank`, {
+          const resp = await modelFetch(`${rerankUrl}/v1/rerank`, {
             method: "POST",
             headers: rerankHeaders,
             body: JSON.stringify({
@@ -6928,13 +7049,21 @@ function incrementAccessCountFn(db: Database, paths: string[]): void {
   `).run(now, ...paths);
 }
 
-function getDocumentsByTypeFn(db: Database, contentType: string, limit: number = 10, opts?: { orderBy?: "operational" | "effective" }): DocumentRow[] {
+export type DocumentsByTypeOpts = {
+  orderBy?: "operational" | "effective";
+  /** The caller stores the text where everybody reads it: leave out every closed collection, also
+   * those this process may open (4k2sd.2). */
+  forEverybody?: boolean;
+};
+
+function getDocumentsByTypeFn(db: Database, contentType: string, limit: number = 10, opts?: DocumentsByTypeOpts): DocumentRow[] {
   // §51.1 D13: "effective" orders/limits by content time (authorship when known).
   // Content-currency callers must use the returned effectiveAt — not modifiedAt —
   // for ordering, cutoff filtering, and displayed dates. Default stays operational.
   const orderExpr = opts?.orderBy === "effective"
     ? "COALESCE(d.authored_at, d.modified_at)"
     : "d.modified_at";
+  const closed = leaveOutSql("d.collection", opts?.forEverybody ? markedCollections(db) : leftOutOf(db));
   return db.prepare(`
     SELECT d.id, d.collection, d.path, d.title, d.hash, d.modified_at as modifiedAt,
            d.authored_at as authoredAt,
@@ -6944,10 +7073,10 @@ function getDocumentsByTypeFn(db: Database, contentType: string, limit: number =
            LENGTH(c.doc) as bodyLength, d.pinned
     FROM documents d
     JOIN content c ON c.hash = d.hash
-    WHERE d.active = 1 AND d.content_type = ?
+    WHERE d.active = 1 AND d.content_type = ?${closed.sql}
     ORDER BY ${orderExpr} DESC
     LIMIT ?
-  `).all(contentType, limit) as DocumentRow[];
+  `).all(contentType, ...closed.params, limit) as DocumentRow[];
 }
 
 function updateObservationFieldsFn(
@@ -6975,6 +7104,7 @@ function updateObservationFieldsFn(
 function getStaleDocumentsFn(db: Database, beforeDate: string): DocumentRow[] {
   // Staleness review stays on operational time (§51.1) — authoredAt/effectiveAt
   // are hydrated only so the returned rows satisfy the DocumentRow contract.
+  const closed = leaveOutSql("d.collection", leftOutOf(db));
   return db.prepare(`
     SELECT d.id, d.collection, d.path, d.title, d.hash, d.modified_at as modifiedAt,
            d.authored_at as authoredAt,
@@ -6984,9 +7114,9 @@ function getStaleDocumentsFn(db: Database, beforeDate: string): DocumentRow[] {
            LENGTH(c.doc) as bodyLength
     FROM documents d
     JOIN content c ON c.hash = d.hash
-    WHERE d.active = 1 AND d.review_by IS NOT NULL AND d.review_by != '' AND d.review_by <= ?
+    WHERE d.active = 1 AND d.review_by IS NOT NULL AND d.review_by != '' AND d.review_by <= ?${closed.sql}
     ORDER BY d.review_by ASC
-  `).all(beforeDate) as DocumentRow[];
+  `).all(beforeDate, ...closed.params) as DocumentRow[];
 }
 
 // =============================================================================
@@ -7794,14 +7924,15 @@ function searchArchivedFn(
   limit: number = 20
 ): { id: number; collection: string; path: string; title: string; archived_at: string; score: number }[] {
   const likePattern = `%${query}%`;
+  const closed = leaveOutSql("d.collection", leftOutOf(db));
   const rows = db.prepare(`
     SELECT d.id, d.collection, d.path, d.title, d.archived_at
     FROM documents d
     LEFT JOIN content c ON c.hash = d.hash
     WHERE d.active = 0 AND d.archived_at IS NOT NULL
-      AND (d.title LIKE ? OR d.path LIKE ? OR d.collection LIKE ? OR c.doc LIKE ?)
+      AND (d.title LIKE ? OR d.path LIKE ? OR d.collection LIKE ? OR c.doc LIKE ?)${closed.sql}
     LIMIT ?
-  `).all(likePattern, likePattern, likePattern, likePattern, limit) as any[];
+  `).all(likePattern, likePattern, likePattern, likePattern, ...closed.params, limit) as any[];
 
   return rows.map((r: any) => ({
     id: r.id, collection: r.collection, path: r.path, title: r.title,

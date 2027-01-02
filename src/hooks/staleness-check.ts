@@ -8,6 +8,7 @@
 
 import type { Store } from "../store.ts";
 import type { HookInput, HookOutput } from "../hooks.ts";
+import { leaveOutSql, leftOutOf } from "../closed-collections.ts";
 import {
   makeContextOutput,
   makeEmptyOutput,
@@ -126,16 +127,17 @@ function findReviewDue(
   const nowStr = now.toISOString();
 
   try {
+    const closed = leaveOutSql("collection", leftOutOf(store.db));
     const rows = store.db.prepare(`
       SELECT collection, path, title, review_by
       FROM documents
       WHERE active = 1
         AND review_by IS NOT NULL
         AND review_by != ''
-        AND review_by <= ?
+        AND review_by <= ?${closed.sql}
       ORDER BY review_by ASC
       LIMIT ?
-    `).all(nowStr, MAX_STALE_NOTES) as { collection: string; path: string; title: string; review_by: string }[];
+    `).all(nowStr, ...closed.params, MAX_STALE_NOTES) as { collection: string; path: string; title: string; review_by: string }[];
 
     return dropPrivate(rows).map(r => ({
       title: r.title,

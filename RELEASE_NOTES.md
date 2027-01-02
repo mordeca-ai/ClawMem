@@ -4,6 +4,56 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.36.103 — Postgres commands print no names of private sessions
+
+- The Postgres commands (`pg reindex`, `pg origin` and the rest) no longer print file names, session names or quoted headers while they work on a collection that can hold private sessions. Progress, warnings, summaries and errors all pass one gate. Numbers stay as they were, and so do the lines that tools/clawmem-pg-reindex reads. (4k2sd.10)
+- To find a broken file, set `CLAWMEM_OPEN_COLLECTIONS=<name>`: the names are shown again for that collection. (4k2sd.10)
+
+---
+
+## v0.36.102 — dependency findings closed, and a collection can be closed
+
+`clawmem collection close <name>` closes a collection: searches leave it out, and naming it is refused (exit 3, or `403` from `clawmem serve`). `clawmem collection open <name>` takes that back. A caller with a gate of its own opens it for its own process with `CLAWMEM_OPEN_COLLECTIONS=<name>`. The marker is a row in the index and is read on every search, so nothing has to restart, but a server from before this version never learns of it: restart those first. Commands and routes that print stored text by another way refuse while anything is closed, and so does every MCP tool. With nothing closed, the output is the same as before. See [closed collections](docs/reference/cli.md#closed-collections).
+
+- Vector search without `-c` compares every open vector while something is closed, so a mostly closed index still gives the full number of hits.
+- The list of commands, hooks, routes and MCP tools in the tests comes from the code. A new one without a rule fails.
+- tests/unit/closed-collections.test.ts, closed-collections-search.test.ts and closed-collections-service.test.ts plant one session in every place that could show it, and look for it in the raw output of the real CLI, service and MCP server.
+- A warning about a broken header no longer names the file or quotes the header when the file is in a closed collection (`backfill-meta`), or when its collection can hold private sessions (Postgres origin load, for either database). (4k2sd.2)
+- Updated the dependency lock file to close five critical findings: node-llama-cpp 3.22.4 (which brings simple-git 4.3.0, cmake-js 8.0.1 and tar 7.5.24), cross-spawn 7.1.2 and proxy-addr 2.0.8. No change to behaviour. (xbgy1.212)
+- A second, separate commit moves eleven more packages inside their present ranges and closes 23 high findings, among them the MCP SDK (1.32.3), hono, fast-uri and zod. tar stays at 7.5.24 until cmake-js allows tar 8. (xbgy1.212)
+- With the new MCP SDK a tool call without `arguments` is taken as an empty call; it used to fail. 14 tools accept that, among them `reindex` and `lifecycle_sweep` (which still only previews by default). (xbgy1.212)
+
+---
+
+## v0.36.101 — Whole documents in Postgres, no lost tries in an outage, no model call while the host is lent
+
+- Postgres load of transcripts: only new or changed text is written, a private session never leaves parts in the open database (vn4rz.163).
+- A document counts as embedded only when every part has a vector; only missing parts are embedded again; one load per collection at a time (vn4rz.164).
+- An embedding server that cannot be reached is no attempt: an outage no longer uses up the tries of a text (vn4rz.165).
+- While the model host is lent out, ClawMem asks no model there and works with words only; it connects again by itself after the release (6ih60.14).
+
+---
+
+## v0.36.100 — a query can leave the reranker out
+
+`clawmem query --no-rerank` and `POST /query` with `"rerank": false` answer in fusion order (word search and vectors, RRF) and never call the reranker. Use it where the reranker's GPU must stay free, or where its answer would come too late. Without the option nothing changes. `rerank` must be a boolean: anything else gets 400. An older server ignores the field and reranks, so update the server before the callers.
+
+- tests/unit/query-rerank-off.test.ts runs the real CLI and the real `clawmem serve` against a fake reranker that turns the order round: 0 calls with the option, at least 1 without it.
+
+---
+
+## v0.36.99 — CLAWMEM_SERVE_ROUTES limits the routes clawmem serve answers
+
+`CLAWMEM_SERVE_ROUTES=<METHOD /path, ...>` lists the routes that `clawmem serve` answers, for example `POST /query,GET /health`. Every other request gets 403, whatever its path or method, and its handler never runs. Without a valid token the answer stays 401. Leave the variable unset and every route answers as before. An empty value or an unknown route stops the start, so a typo cannot open or close something by accident. The start-up lines name the open routes.
+
+`CLAWMEM_API_TOKEN` is now read when the server starts, not when the module loads.
+
+- tests/unit/server-routes.test.ts builds its cases from the server's own route table: 128 pass. Before the check existed, 76 of them failed. With the check switched off, 63 fail.
+- The existing server tests pass unchanged.
+- Nothing answers ahead of the route check: Bun's development mode is off (it answered `GET /bun:info` by itself), and a malformed `Host` header gets 400.
+
+---
+
 ## v0.36.98 — CLAWMEM_QUERY_RERANK_CAP caps the candidates a query reranks
 
 `CLAWMEM_QUERY_RERANK_CAP=<n>` sets how many fused candidates the CLI `query` (and `clawmem serve`'s `POST /query`) sends to the reranker. The default stays 30, or `limit` when that is larger, and the cap never goes below `limit`. Each retrieval arm still fetches the same pool, so fusion ranks the same candidates. Use it where a caller keeps a few hits under a short time budget: rerank time grows with the number of candidates.

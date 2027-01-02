@@ -491,6 +491,7 @@ clawmem bootstrap <vault> [--name N] [--skip-embed]  One-command setup
 clawmem collection add <path> --name <name>     Add a collection
 clawmem collection list                         List collections
 clawmem collection remove <name>                Remove a collection
+clawmem collection close|open <name>            Leave a collection out of every search, or take that back
 
 clawmem update [--pull] [--embed]               Incremental re-scan
 clawmem mine <dir> [-c name] [--embed] [--synthesize]  Import conversation exports (--synthesize runs post-import LLM fact extraction, v0.7.2; preserves per-exchange authored_at, v0.27.0)
